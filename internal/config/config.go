@@ -11,28 +11,32 @@ import (
 )
 
 const (
-	defaultPort            = "8080"
-	defaultGinMode         = "debug"
-	defaultJWTExpiry       = 24 * time.Hour
-	defaultReadTimeout     = 10 * time.Second
-	defaultWriteTimeout    = 10 * time.Second
-	defaultIdleTimeout     = 60 * time.Second
-	defaultShutdownTimeout = 10 * time.Second
-	minJWTSecretLength     = 32
+	defaultPort               = "8080"
+	defaultGinMode            = "debug"
+	defaultJWTExpiry          = 24 * time.Hour
+	defaultRedpandaBrokers    = "localhost:19092"
+	defaultOutboxPollInterval = 1 * time.Second
+	defaultReadTimeout        = 10 * time.Second
+	defaultWriteTimeout       = 10 * time.Second
+	defaultIdleTimeout        = 60 * time.Second
+	defaultShutdownTimeout    = 10 * time.Second
+	minJWTSecretLength        = 32
 )
 
 // Config holds validated application configuration loaded from environment variables.
 type Config struct {
-	Port            string
-	GinMode         string
-	DatabaseURL     string
-	JWTSecret       string
-	JWTExpiry       time.Duration
-	AuthDisabled    bool
-	ReadTimeout     time.Duration
-	WriteTimeout    time.Duration
-	IdleTimeout     time.Duration
-	ShutdownTimeout time.Duration
+	Port               string
+	GinMode            string
+	DatabaseURL        string
+	RedpandaBrokers    []string
+	OutboxPollInterval time.Duration
+	JWTSecret          string
+	JWTExpiry          time.Duration
+	AuthDisabled       bool
+	ReadTimeout        time.Duration
+	WriteTimeout       time.Duration
+	IdleTimeout        time.Duration
+	ShutdownTimeout    time.Duration
 }
 
 // Load reads environment variables, applies defaults, and validates all settings.
@@ -55,12 +59,19 @@ func Load() (Config, error) {
 		return Config{}, err
 	}
 
+	var err error
+	if cfg.RedpandaBrokers, err = parseBrokers(getEnvOrDefault("REDPANDA_BROKERS", defaultRedpandaBrokers)); err != nil {
+		return Config{}, err
+	}
+	if cfg.OutboxPollInterval, err = parsePositiveDuration("OUTBOX_POLL_INTERVAL", defaultOutboxPollInterval); err != nil {
+		return Config{}, err
+	}
+
 	cfg.JWTSecret = strings.TrimSpace(os.Getenv("JWT_SECRET"))
 	if len(cfg.JWTSecret) < minJWTSecretLength {
 		return Config{}, fmt.Errorf("JWT_SECRET is required and must be at least %d characters", minJWTSecretLength)
 	}
 
-	var err error
 	if cfg.JWTExpiry, err = parsePositiveDuration("JWT_EXPIRY", defaultJWTExpiry); err != nil {
 		return Config{}, err
 	}
@@ -149,4 +160,20 @@ func parseBoolEnv(key string, fallback bool) (bool, error) {
 		return false, fmt.Errorf("%s must be a valid boolean: %w", key, err)
 	}
 	return val, nil
+}
+
+func parseBrokers(raw string) ([]string, error) {
+	parts := strings.Split(raw, ",")
+	brokers := make([]string, 0, len(parts))
+	for _, p := range parts {
+		trimmed := strings.TrimSpace(p)
+		if trimmed == "" {
+			return nil, errors.New("REDPANDA_BROKERS must not contain empty broker addresses")
+		}
+		brokers = append(brokers, trimmed)
+	}
+	if len(brokers) == 0 {
+		return nil, errors.New("REDPANDA_BROKERS must contain at least one broker")
+	}
+	return brokers, nil
 }

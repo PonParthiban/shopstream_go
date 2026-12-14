@@ -18,6 +18,8 @@ func TestLoad_Defaults(t *testing.T) {
 	t.Setenv("DATABASE_URL", validDatabaseURL)
 	t.Setenv("PORT", "")
 	t.Setenv("GIN_MODE", "")
+	t.Setenv("REDPANDA_BROKERS", "")
+	t.Setenv("OUTBOX_POLL_INTERVAL", "")
 	t.Setenv("JWT_EXPIRY", "")
 	t.Setenv("READ_TIMEOUT", "")
 	t.Setenv("WRITE_TIMEOUT", "")
@@ -29,6 +31,8 @@ func TestLoad_Defaults(t *testing.T) {
 	assert.Equal(t, "8080", cfg.Port)
 	assert.Equal(t, "debug", cfg.GinMode)
 	assert.Equal(t, validDatabaseURL, cfg.DatabaseURL)
+	assert.Equal(t, []string{"localhost:19092"}, cfg.RedpandaBrokers)
+	assert.Equal(t, 1*time.Second, cfg.OutboxPollInterval)
 	assert.Equal(t, validSecret, cfg.JWTSecret)
 	assert.Equal(t, 24*time.Hour, cfg.JWTExpiry)
 	assert.Equal(t, 10*time.Second, cfg.ReadTimeout)
@@ -40,6 +44,8 @@ func TestLoad_Defaults(t *testing.T) {
 func TestLoad_CustomValues(t *testing.T) {
 	t.Setenv("JWT_SECRET", validSecret)
 	t.Setenv("DATABASE_URL", validDatabaseURL)
+	t.Setenv("REDPANDA_BROKERS", "broker1:19092, broker2:19092")
+	t.Setenv("OUTBOX_POLL_INTERVAL", "500ms")
 	t.Setenv("PORT", "9090")
 	t.Setenv("GIN_MODE", "release")
 	t.Setenv("JWT_EXPIRY", "2h")
@@ -52,6 +58,8 @@ func TestLoad_CustomValues(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, "9090", cfg.Port)
 	assert.Equal(t, "release", cfg.GinMode)
+	assert.Equal(t, []string{"broker1:19092", "broker2:19092"}, cfg.RedpandaBrokers)
+	assert.Equal(t, 500*time.Millisecond, cfg.OutboxPollInterval)
 	assert.Equal(t, 2*time.Hour, cfg.JWTExpiry)
 	assert.Equal(t, 5*time.Second, cfg.ReadTimeout)
 	assert.Equal(t, 15*time.Second, cfg.WriteTimeout)
@@ -95,6 +103,14 @@ func TestLoad_ValidationErrors(t *testing.T) {
 		{
 			name: "invalid gin mode",
 			env:  map[string]string{"JWT_SECRET": validSecret, "DATABASE_URL": validDatabaseURL, "GIN_MODE": "production"},
+		},
+		{
+			name: "invalid redpanda brokers",
+			env:  map[string]string{"JWT_SECRET": validSecret, "DATABASE_URL": validDatabaseURL, "REDPANDA_BROKERS": "localhost:19092, "},
+		},
+		{
+			name: "invalid outbox poll interval",
+			env:  map[string]string{"JWT_SECRET": validSecret, "DATABASE_URL": validDatabaseURL, "OUTBOX_POLL_INTERVAL": "0s"},
 		},
 		{
 			name: "invalid jwt expiry",

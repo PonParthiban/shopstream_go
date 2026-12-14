@@ -40,6 +40,59 @@ services:
         "postgres://${POSTGRES_USER:-shopstream}:${POSTGRES_PASSWORD:-shopstream_dev_password}@shopstream-postgres:5432/${POSTGRES_DB:-shopstream}?sslmode=disable",
       ]
 
+  shopstream-redpanda:
+    image: docker.redpanda.com/redpandadata/redpanda:v26.3.2
+    container_name: shopstream-redpanda
+    command:
+      - redpanda
+      - start
+      - --kafka-addr
+      - internal://0.0.0.0:9092,external://0.0.0.0:19092
+      - --advertise-kafka-addr
+      - internal://shopstream-redpanda:9092,external://localhost:19092
+      - --mode
+      - dev-container
+      - --smp
+      - "1"
+    ports:
+      - "19092:19092"
+      - "19644:9644"
+    volumes:
+      - shopstream-redpanda-data:/var/lib/redpanda/data
+    networks:
+      - shopstream-net
+    healthcheck:
+      test: ["CMD-SHELL", "rpk cluster health | grep -E 'Healthy:.+true'"]
+      interval: 5s
+      timeout: 5s
+      retries: 15
+
+  shopstream-redpanda-console:
+    image: docker.redpanda.com/redpandadata/console:v3.15.0
+    container_name: shopstream-redpanda-console
+    depends_on:
+      shopstream-redpanda:
+        condition: service_healthy
+    entrypoint: /bin/sh
+    command:
+      - -c
+      - |
+        cat <<'EOF' > /tmp/config.yml
+        kafka:
+          brokers: ["shopstream-redpanda:9092"]
+        redpanda:
+          adminApi:
+            enabled: true
+            urls: ["http://shopstream-redpanda:9644"]
+        EOF
+        exec /app/console
+    environment:
+      CONFIG_FILEPATH: /tmp/config.yml
+    ports:
+      - "18080:8080"
+    networks:
+      - shopstream-net
+
 networks:
   shopstream-net:
     name: shopstream-net
@@ -48,3 +101,5 @@ networks:
 volumes:
   shopstream-pg-data:
     name: shopstream-pg-data
+  shopstream-redpanda-data:
+    name: shopstream-redpanda-data

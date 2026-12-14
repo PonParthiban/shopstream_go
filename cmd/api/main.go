@@ -14,6 +14,7 @@ import (
 	"github.com/PonParthiban/shopstream-go/internal/handlers"
 	"github.com/PonParthiban/shopstream-go/internal/middleware"
 	"github.com/PonParthiban/shopstream-go/internal/models"
+	"github.com/PonParthiban/shopstream-go/internal/outbox"
 	"github.com/PonParthiban/shopstream-go/internal/repository"
 	"github.com/PonParthiban/shopstream-go/internal/routes"
 	"github.com/PonParthiban/shopstream-go/internal/services"
@@ -48,9 +49,24 @@ func run(logger *slog.Logger) error {
 	defer pool.Close()
 	logger.Info("connected to PostgreSQL")
 
+	kafkaPublisher, err := outbox.NewKafkaPublisher(cfg.RedpandaBrokers)
+	if err != nil {
+		return err
+	}
+	defer kafkaPublisher.Close()
+
+	if err := kafkaPublisher.Ping(context.Background()); err != nil {
+		return err
+	}
+	if err := kafkaPublisher.EnsureTopic(context.Background(), outbox.TopicOrdersCreated); err != nil {
+		return err
+	}
+	logger.Info("connected to Redpanda", slog.Any("brokers", cfg.RedpandaBrokers))
+
 	productRepo := repository.NewPostgresProductRepository(pool)
 	userRepo := repository.NewPostgresUserRepository(pool)
 	orderRepo := repository.NewPostgresOrderRepository(pool)
+	outboxRepo := repository.NewPostgresOutboxRepository(pool)
 	txManager := repository.NewPostgresTransactor(pool)
 
 	if cfg.AuthDisabled {
@@ -63,7 +79,12 @@ func run(logger *slog.Logger) error {
 	tokenService := services.NewJWTTokenService(cfg.JWTSecret, cfg.JWTExpiry)
 	productService := services.NewProductService(productRepo)
 	userService := services.NewUserService(userRepo, tokenService)
-	orderService := services.NewOrderService(orderRepo, productRepo, services.WithOrderTransactor(txManager))
+	orderService := services.NewOrderService(
+		orderRepo,
+		productRepo,
+		services.WithOrderTransactor(txManager),
+		services.WithOrderOutbox(outboxRepo),
+	)
 	inventoryService := services.NewInventoryService(productRepo)
 
 	healthHandler := handlers.NewHealthHandler()
@@ -100,14 +121,25 @@ func run(logger *slog.Logger) error {
 		close(serverErr)
 	}()
 
+	relayWorker := outbox.NewRelayWorker(outboxRepo, kafkaPublisher, logger, cfg.OutboxPollInterval)
+	workerCtx, cancelWorker := context.WithCancel(context.Background())
+	workerDone := make(chan struct{})
+	go func() {
+		defer close(workerDone)
+		relayWorker.Run(workerCtx)
+	}()
+
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
 	select {
 	case err := <-serverErr:
+		cancelWorker()
+		<-workerDone
 		if err != nil {
 			return err
 		}
+		return nil
 	case <-ctx.Done():
 		logger.Info("shutdown signal received")
 	}
@@ -115,8 +147,21 @@ func run(logger *slog.Logger) error {
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), cfg.ShutdownTimeout)
 	defer cancel()
 
+	var shutdownErr error
 	if err := srv.Shutdown(shutdownCtx); err != nil {
-		return err
+		shutdownErr = err
+	}
+
+	// Stop outbox polling and wait for any in-flight publish cycle before kafkaPublisher.Close() runs via defer.
+	cancelWorker()
+	select {
+	case <-workerDone:
+	case <-shutdownCtx.Done():
+		logger.Warn("timed out waiting for outbox relay worker to stop")
+	}
+
+	if shutdownErr != nil {
+		return shutdownErr
 	}
 
 	logger.Info("server stopped cleanly")

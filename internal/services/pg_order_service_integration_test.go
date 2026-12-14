@@ -55,7 +55,7 @@ func setupServicePostgresPool(t *testing.T) *pgxpool.Pool {
 	require.NoError(t, err)
 	t.Cleanup(pool.Close)
 
-	_, err = pool.Exec(ctx, "TRUNCATE TABLE order_items, orders, products, users CASCADE")
+	_, err = pool.Exec(ctx, "TRUNCATE TABLE outbox_events, order_items, orders, products, users CASCADE")
 	require.NoError(t, err)
 
 	return pool

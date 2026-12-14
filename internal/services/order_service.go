@@ -2,6 +2,7 @@ package services
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"math"
@@ -27,6 +28,7 @@ type OrderService interface {
 type orderService struct {
 	orderRepo   repository.OrderRepository
 	productRepo repository.ProductRepository
+	outboxRepo  repository.OutboxRepository
 	transactor  repository.Transactor
 }
 
@@ -37,6 +39,13 @@ type OrderServiceOption func(*orderService)
 func WithOrderTransactor(tx repository.Transactor) OrderServiceOption {
 	return func(s *orderService) {
 		s.transactor = tx
+	}
+}
+
+// WithOrderOutbox configures the transactional outbox repository for OrderCreated events.
+func WithOrderOutbox(outbox repository.OutboxRepository) OrderServiceOption {
+	return func(s *orderService) {
+		s.outboxRepo = outbox
 	}
 }
 
@@ -117,8 +126,30 @@ func (s *orderService) Create(ctx context.Context, userID uuid.UUID, req models.
 			return err
 		}
 
-		// Phase 3 seam: within this same unit-of-work transaction, insert an OrderCreated
-		// record into the transactional outbox table for asynchronous Kafka publishing.
+		if s.outboxRepo != nil {
+			payload, err := json.Marshal(order)
+			if err != nil {
+				if s.transactor == nil {
+					_ = s.productRepo.RestoreStockBatch(context.Background(), req.Items)
+				}
+				return fmt.Errorf("marshal order created event: %w", err)
+			}
+
+			outboxEvent := &models.OutboxEvent{
+				ID:            uuid.New(),
+				AggregateType: models.OutboxAggregateOrder,
+				AggregateID:   order.ID,
+				EventType:     models.OutboxEventOrderCreated,
+				Payload:       payload,
+				CreatedAt:     order.CreatedAt,
+			}
+			if err := s.outboxRepo.Insert(txCtx, outboxEvent); err != nil {
+				if s.transactor == nil {
+					_ = s.productRepo.RestoreStockBatch(context.Background(), req.Items)
+				}
+				return fmt.Errorf("insert outbox event: %w", err)
+			}
+		}
 
 		createdOrder = order
 		return nil

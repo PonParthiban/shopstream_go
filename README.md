@@ -1,6 +1,6 @@
-# ShopStream Go REST API (Phase 2 – PostgreSQL)
+# ShopStream Go REST API (Phase 3 – Kafka/Redpanda Transactional Outbox)
 
-ShopStream is an event-driven e-commerce platform backend written in Go with Gin and PostgreSQL (`pgx/v5`). Phase 2 replaces runtime in-memory storage with PostgreSQL persistence, numbered SQL migrations (`golang-migrate`), and serializable/row-locked atomic stock deduction inside database transactions.
+ShopStream is an event-driven e-commerce platform backend written in Go with Gin, PostgreSQL (`pgx/v5`), and Redpanda (`franz-go`). Phase 3 introduces reliable `OrderCreated` event publishing via the transactional outbox pattern.
 
 ## Architecture
 
@@ -10,7 +10,8 @@ shopstream-go/
 ├── migrations/                   # Numbered up/down SQL migrations + go:embed FS
 ├── internal/
 │   ├── config/                   # Env var loading, defaults, and startup validation (DATABASE_URL, JWT_SECRET)
-│   ├── models/                   # Domain entities, DTOs, and JSON response envelopes
+│   ├── models/                   # Domain entities, DTOs, outbox event model, and JSON envelopes
+│   ├── outbox/                   # Kafka/Redpanda publisher (franz-go) and outbox relay worker
 │   ├── repository/               # Repository interfaces, pgx Postgres stores, and in-memory stores (unit tests)
 │   ├── services/                 # Business logic, validation, typed errors, JWT service
 │   ├── middleware/               # Request logging (slog), JSON panic recovery, JWT auth + dev bypass
@@ -41,6 +42,7 @@ To avoid colliding with other local stacks on the same machine, ShopStream uses 
 | ClickHouse | `shopstream-clickhouse` | `18123` (HTTP), `19000` (Native) | `8123`, `9000` | Volume `shopstream-clickhouse-data`, DB `shopstream_analytics` | Phase 5 |
 
 - **Error Mapping:** `internal/repository/pg_errors.go` maps `pgx.ErrNoRows` → `repository.ErrNotFound` and SQLSTATE `23505` (unique violation) → `repository.ErrConflict` in one place.
+- **Transactional Outbox & Relay (`internal/outbox`):** `OrderService.Create` writes an `OrderCreated` record into `outbox_events` inside the same `pgx` transaction as stock deduction and `orders`/`order_items` inserts. A background `RelayWorker` goroutine polls unpublished rows (`WHERE published_at IS NULL`) and publishes them to `shopstream.orders.created` keyed by `aggregate_id` (`order.ID`) using `franz-go`, delivering **at-least-once** semantics.
 
 ## Environment Variables
 
@@ -51,6 +53,8 @@ Copy `.env.example` or export variables directly:
 | `PORT` | No | `8080` | HTTP listen port (`1`–`65535`) |
 | `GIN_MODE` | No | `debug` | Gin mode (`debug`, `release`, `test`) |
 | `DATABASE_URL` | **Yes** | — | PostgreSQL connection URL (`postgres://...` or `postgresql://...`) |
+| `REDPANDA_BROKERS` | No | `localhost:19092` | Comma-separated Kafka/Redpanda bootstrap broker addresses |
+| `OUTBOX_POLL_INTERVAL` | No | `1s` | Poll interval for the background outbox relay worker |
 | `JWT_SECRET` | **Yes** | — | HS256 signing secret (minimum 32 characters) |
 | `JWT_EXPIRY` | No | `24h` | JWT lifetime duration (positive Go duration) |
 | `AUTH_DISABLED` | No | `false` | Local testing only: bypass JWT auth and seed/inject dummy dev user (`00000000-0000-0000-0000-000000000001`). Never enable in production. |
@@ -64,9 +68,9 @@ Copy `.env.example` or export variables directly:
 PostgreSQL is required to run the server.
 
 ```bash
-# 1. Start local PostgreSQL via Docker Compose (container shopstream-postgres on localhost:5433)
-make db-up
-# or: docker compose -p shopstream up -d --wait shopstream-postgres
+# 1. Start local PostgreSQL and Redpanda + Console via Docker Compose
+make stack-up
+# or separately: make db-up && make kafka-up
 
 # 2. Apply SQL migrations
 make migrate-up
@@ -74,11 +78,13 @@ make migrate-up
 
 # 3. Export required environment variables
 export DATABASE_URL="postgres://shopstream:shopstream_dev_password@localhost:5433/shopstream?sslmode=disable"
+export REDPANDA_BROKERS="localhost:19092"
+export OUTBOX_POLL_INTERVAL="1s"
 export JWT_SECRET="replace-this-with-a-secure-32-plus-character-secret"
 export PORT=8080
 export GIN_MODE=debug
 
-# 4. Run the API server
+# 4. Run the API server (starts both HTTP server and background outbox relay worker)
 make run
 # or: go run ./cmd/api
 
@@ -239,9 +245,35 @@ curl -s -X POST http://localhost:8080/api/orders \
 curl -s http://localhost:8080/api/orders
 ```
 
-## Phase 3 Readiness (Transactional Outbox & Kafka/Redpanda)
+## Outbox Relay Worker & Kafka/Redpanda Topics
 
-When adding event publishing in Phase 3:
-1. **Outbox Migration:** Add a new migration (`000004_create_outbox_events.up.sql` / `.down.sql`) for an `outbox_events` table (`id`, `aggregate_type`, `aggregate_id`, `event_type`, `payload` JSONB, `created_at`, `published_at`).
-2. **Atomic Event Recording:** Inside `OrderService.Create`'s `PostgresTransactor.WithinTransaction` block (at the existing Phase 3 seam comment), call an `OutboxRepository.Insert(txCtx, ...)` method so the `OrderCreated` event is committed atomically in the same PostgreSQL transaction as the stock deduction and `orders`/`order_items` inserts.
-3. **Kafka/Redpanda Producer Hook:** Run a background outbox relay worker (or CDC consumer) that polls/claims unpublished rows from `outbox_events`, publishes `OrderCreated` messages to Kafka/Redpanda, and marks `published_at`, shutting down cleanly on the same `signal.NotifyContext` used by `cmd/api/main.go`.
+### Topic Naming & Partitioning
+- `shopstream.orders.created` — Published when an order is committed (`event_type = "OrderCreated"`).
+  - **Key:** `aggregate_id` (`order.ID` UUID string) so all events for a given order route to the same partition.
+  - **Headers:** `event_id`, `event_type`, `aggregate_type`.
+  - **Payload:** JSON-serialized `Order` including `items` (`product_id`, `quantity`, `unit_price_cents`) and `total_amount_cents`.
+  - **Delivery Guarantee:** At-least-once (downstream consumers should deduplicate by `event_id` or process idempotently).
+
+### Relay Worker Behavior
+- Configured via `REDPANDA_BROKERS` (default `localhost:19092`) and `OUTBOX_POLL_INTERVAL` (default `1s`).
+- `cmd/api/main.go` verifies Redpanda connectivity (`Ping`) at startup, runs `RelayWorker.Run` in a background goroutine, retries failed publishes with exponential backoff (up to `30s`) without dropping unpublished rows, and drains/closes cleanly on `SIGINT`/`SIGTERM`.
+
+### Manually Inspecting / Consuming Events for Debugging
+- **Redpanda Console UI:** Open `http://localhost:18080` in your browser to browse topics, partitions, headers, and message payloads.
+- **Using `rpk` inside the container:**
+  ```bash
+  docker exec -it shopstream-postgres psql -U shopstream -d shopstream -c "SELECT id, aggregate_id, event_type, published_at FROM outbox_events ORDER BY created_at DESC LIMIT 10;"
+  docker exec -it shopstream-redpanda rpk topic consume shopstream.orders.created --offset start --format '%k | %h | %v\n'
+  ```
+- **Using `kcat` from the host:**
+  ```bash
+  kcat -b localhost:19092 -t shopstream.orders.created -C -o beginning -f 'Key=%k Headers=%h Value=%s\n'
+  ```
+
+## Phase 4 Readiness (Notification Service Consumer)
+
+When building the Phase 4 notification service consuming `shopstream.orders.created`:
+1. **Consumer Group:** Subscribe to `shopstream.orders.created` with a dedicated consumer group (e.g. `shopstream-notifications`).
+2. **Idempotency:** Because the outbox relay provides **at-least-once** delivery, deduplicate notifications using the `event_id` message header (or `(aggregate_id, event_type)`).
+3. **Payload Schema:** Deserialize the message value into `Order` (`id`, `user_id`, `items`, `total_amount_cents`, `status`, `created_at`) and look up the user's email if needed for notification delivery.
+4. **Future Events:** Additional lifecycle events (e.g. `shopstream.inventory.updated`) will follow the same `outbox_events` + `shopstream.<domain>.<action>` convention.

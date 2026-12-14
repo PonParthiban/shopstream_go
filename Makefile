@@ -1,4 +1,4 @@
-.PHONY: run build test test-race test-integration vet fmt check tidy clean db-up db-down migrate-up migrate-down
+.PHONY: run build test test-race test-integration vet fmt check tidy clean db-up db-down kafka-up kafka-down stack-up stack-down migrate-up migrate-down
 
 BINARY_NAME := shopstream-api
 COMPOSE := docker compose -p shopstream
@@ -22,6 +22,18 @@ db-up:
 	$(COMPOSE) up -d --wait shopstream-postgres
 
 db-down:
+	$(COMPOSE) stop shopstream-postgres
+
+kafka-up:
+	$(COMPOSE) up -d --wait shopstream-redpanda shopstream-redpanda-console
+
+kafka-down:
+	$(COMPOSE) stop shopstream-redpanda shopstream-redpanda-console
+
+stack-up:
+	$(COMPOSE) up -d --wait shopstream-postgres shopstream-redpanda shopstream-redpanda-console
+
+stack-down:
 	$(COMPOSE) down
 
 migrate-up:
