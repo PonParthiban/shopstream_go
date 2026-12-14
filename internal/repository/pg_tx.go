@@ -10,7 +10,8 @@ import (
 
 type txContextKey struct{}
 
-type dbQuerier interface {
+// DBQuerier is satisfied by both *pgxpool.Pool and pgx.Tx.
+type DBQuerier interface {
 	Exec(ctx context.Context, sql string, arguments ...any) (pgconn.CommandTag, error)
 	Query(ctx context.Context, sql string, args ...any) (pgx.Rows, error)
 	QueryRow(ctx context.Context, sql string, args ...any) pgx.Row
@@ -26,11 +27,16 @@ func txFromContext(ctx context.Context) (pgx.Tx, bool) {
 	return tx, ok && tx != nil
 }
 
-func querierFromContext(ctx context.Context, pool *pgxpool.Pool) dbQuerier {
+// QuerierFromContext returns the active transaction from ctx if present, otherwise pool.
+func QuerierFromContext(ctx context.Context, pool *pgxpool.Pool) DBQuerier {
 	if tx, ok := txFromContext(ctx); ok {
 		return tx
 	}
 	return pool
+}
+
+func querierFromContext(ctx context.Context, pool *pgxpool.Pool) DBQuerier {
+	return QuerierFromContext(ctx, pool)
 }
 
 // Transactor runs a function inside an atomic persistence unit of work.

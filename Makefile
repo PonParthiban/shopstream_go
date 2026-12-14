@@ -1,13 +1,20 @@
-.PHONY: run build test test-race test-integration vet fmt check tidy clean db-up db-down kafka-up kafka-down stack-up stack-down migrate-up migrate-down
+.PHONY: run run-notifier build build-notifier test test-race test-integration vet fmt check tidy clean db-up db-down kafka-up kafka-down stack-up stack-down migrate-up migrate-down
 
 BINARY_NAME := shopstream-api
+NOTIFIER_BINARY_NAME := shopstream-notifier
 COMPOSE := docker compose -p shopstream
 
 run:
 	go run ./cmd/api
 
+run-notifier:
+	go run ./cmd/notifier
+
 build:
 	go build -o bin/$(BINARY_NAME) ./cmd/api
+
+build-notifier:
+	go build -o bin/$(NOTIFIER_BINARY_NAME) ./cmd/notifier
 
 test:
 	go test -v ./...

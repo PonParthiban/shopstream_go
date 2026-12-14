@@ -67,6 +67,7 @@ func run(logger *slog.Logger) error {
 	userRepo := repository.NewPostgresUserRepository(pool)
 	orderRepo := repository.NewPostgresOrderRepository(pool)
 	outboxRepo := repository.NewPostgresOutboxRepository(pool)
+	notificationRepo := repository.NewPostgresNotificationRepository(pool)
 	txManager := repository.NewPostgresTransactor(pool)
 
 	if cfg.AuthDisabled {
@@ -86,12 +87,14 @@ func run(logger *slog.Logger) error {
 		services.WithOrderOutbox(outboxRepo),
 	)
 	inventoryService := services.NewInventoryService(productRepo)
+	notificationService := services.NewNotificationService(notificationRepo)
 
 	healthHandler := handlers.NewHealthHandler()
 	productHandler := handlers.NewProductHandler(productService)
 	userHandler := handlers.NewUserHandler(userService)
 	orderHandler := handlers.NewOrderHandler(orderService)
 	inventoryHandler := handlers.NewInventoryHandler(inventoryService)
+	notificationHandler := handlers.NewNotificationHandler(notificationService)
 
 	router := routes.SetupRouter(
 		logger,
@@ -101,6 +104,7 @@ func run(logger *slog.Logger) error {
 		userHandler,
 		orderHandler,
 		inventoryHandler,
+		notificationHandler,
 		routes.WithAuthDisabled(cfg.AuthDisabled),
 	)
 

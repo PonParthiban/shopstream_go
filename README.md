@@ -1,17 +1,20 @@
-# ShopStream Go REST API (Phase 3 – Kafka/Redpanda Transactional Outbox)
+# ShopStream Go Platform (Phase 4 – Notification Service)
 
-ShopStream is an event-driven e-commerce platform backend written in Go with Gin, PostgreSQL (`pgx/v5`), and Redpanda (`franz-go`). Phase 3 introduces reliable `OrderCreated` event publishing via the transactional outbox pattern.
+ShopStream is an event-driven e-commerce platform backend written in Go with Gin, PostgreSQL (`pgx/v5`), and Redpanda (`franz-go`). Phase 4 adds a standalone notification consumer binary (`cmd/notifier`) with transactional event deduplication (`processed_events`) and notification persistence (`notifications`), plus `GET /api/notifications` on the REST API.
 
 ## Architecture
 
 ```
 shopstream-go/
-├── cmd/api/main.go               # Composition root: config, pgxpool ping/close, DI wiring, graceful shutdown
+├── cmd/
+│   ├── api/main.go               # API server: HTTP endpoints, outbox relay worker, graceful shutdown
+│   └── notifier/main.go          # Standalone notification consumer binary (shopstream-notifications)
 ├── migrations/                   # Numbered up/down SQL migrations + go:embed FS
 ├── internal/
-│   ├── config/                   # Env var loading, defaults, and startup validation (DATABASE_URL, JWT_SECRET)
-│   ├── models/                   # Domain entities, DTOs, outbox event model, and JSON envelopes
+│   ├── config/                   # Env var loading & validation (API and Notifier configs)
+│   ├── models/                   # Domain entities, DTOs, outbox & notification models
 │   ├── outbox/                   # Kafka/Redpanda publisher (franz-go) and outbox relay worker
+│   ├── notifier/                 # Kafka consumer, LogNotifier, and Postgres dedup repository
 │   ├── repository/               # Repository interfaces, pgx Postgres stores, and in-memory stores (unit tests)
 │   ├── services/                 # Business logic, validation, typed errors, JWT service
 │   ├── middleware/               # Request logging (slog), JSON panic recovery, JWT auth + dev bypass
@@ -54,7 +57,9 @@ Copy `.env.example` or export variables directly:
 | `GIN_MODE` | No | `debug` | Gin mode (`debug`, `release`, `test`) |
 | `DATABASE_URL` | **Yes** | — | PostgreSQL connection URL (`postgres://...` or `postgresql://...`) |
 | `REDPANDA_BROKERS` | No | `localhost:19092` | Comma-separated Kafka/Redpanda bootstrap broker addresses |
-| `OUTBOX_POLL_INTERVAL` | No | `1s` | Poll interval for the background outbox relay worker |
+| `OUTBOX_POLL_INTERVAL` | No | `1s` | Poll interval for the background outbox relay worker (API) |
+| `NOTIFIER_CONSUMER_GROUP` | No | `shopstream-notifications` | Kafka consumer group ID (`cmd/notifier`) |
+| `NOTIFIER_TOPIC` | No | `shopstream.orders.created` | Topic consumed by `cmd/notifier` |
 | `JWT_SECRET` | **Yes** | — | HS256 signing secret (minimum 32 characters) |
 | `JWT_EXPIRY` | No | `24h` | JWT lifetime duration (positive Go duration) |
 | `AUTH_DISABLED` | No | `false` | Local testing only: bypass JWT auth and seed/inject dummy dev user (`00000000-0000-0000-0000-000000000001`). Never enable in production. |
@@ -84,9 +89,17 @@ export JWT_SECRET="replace-this-with-a-secure-32-plus-character-secret"
 export PORT=8080
 export GIN_MODE=debug
 
-# 4. Run the API server (starts both HTTP server and background outbox relay worker)
+# 4. Run the API server (starts HTTP server + background outbox relay worker)
 make run
 # or: go run ./cmd/api
+
+# 5. In a second terminal, run the standalone Notification Service consumer
+make run-notifier
+# or: go run ./cmd/notifier
+
+# 6. Build binaries
+make build
+make build-notifier
 
 # 5. Build the binary
 make build
@@ -188,6 +201,13 @@ curl -s "http://localhost:8080/api/orders/$ORDER_ID" \
   -H "Authorization: Bearer $TOKEN"
 ```
 
+### Notifications
+```bash
+# List authenticated user's persisted notifications (auth required, paginated)
+curl -s "http://localhost:8080/api/notifications?limit=20&offset=0" \
+  -H "Authorization: Bearer $TOKEN"
+```
+
 ### Full End-to-End Flow
 
 #### Mode 1: Normal Auth Flow (Register → Login → Create Product → Create Order → List Orders)
@@ -270,10 +290,27 @@ curl -s http://localhost:8080/api/orders
   kcat -b localhost:19092 -t shopstream.orders.created -C -o beginning -f 'Key=%k Headers=%h Value=%s\n'
   ```
 
-## Phase 4 Readiness (Notification Service Consumer)
+## Phase 5 Readiness (ClickHouse Analytics Consumer)
 
-When building the Phase 4 notification service consuming `shopstream.orders.created`:
-1. **Consumer Group:** Subscribe to `shopstream.orders.created` with a dedicated consumer group (e.g. `shopstream-notifications`).
-2. **Idempotency:** Because the outbox relay provides **at-least-once** delivery, deduplicate notifications using the `event_id` message header (or `(aggregate_id, event_type)`).
-3. **Payload Schema:** Deserialize the message value into `Order` (`id`, `user_id`, `items`, `total_amount_cents`, `status`, `created_at`) and look up the user's email if needed for notification delivery.
-4. **Future Events:** Additional lifecycle events (e.g. `shopstream.inventory.updated`) will follow the same `outbox_events` + `shopstream.<domain>.<action>` convention.
+When building the Phase 5 ClickHouse analytics consumer:
+1. **Independent Consumer Group:** Subscribe to `shopstream.orders.created` using its own consumer group (e.g., `shopstream-analytics`) so analytics reads every order event independently from `shopstream-notifications`.
+2. **Aggregation vs. Side Effects:** Unlike the notification service (which triggers per-order user notifications), the analytics consumer batches/aggregates `OrderCreated` payloads (`total_amount_cents`, `items`, `created_at`) into ClickHouse tables (`shopstream_analytics` DB, e.g., `ReplacingMergeTree` or `order_id` deduplication) for OLAP queries.
+3. **Host Ports:** Phase 5 ClickHouse will bind host ports `18123` (HTTP) and `19000` (Native) on `shopstream-net` with explicit volume `shopstream-clickhouse-data`.
+
+## Notification Service (`cmd/notifier`) Operations & Debugging
+
+- **Deduplication & Delivery Guarantee:** `OrderCreatedHandler` executes `INSERT INTO processed_events ... ON CONFLICT DO NOTHING` and `INSERT INTO notifications ...` inside one PostgreSQL transaction, committing Kafka offsets manually only afterward. DB persistence is strictly atomic (zero duplicate notifications on Kafka redelivery or crash-before-commit). Note that once a real external email/SMS provider is plugged behind `Notifier`, calling it inside the DB transaction leaves a narrow window where a crash after external send and before DB commit could cause an at-least-once duplicate external send (solved later if needed via an async delivery status column).
+- **Maintenance Note (`processed_events` pruning):** `processed_events` grows monotonically; schedule a periodic retention job (e.g., `DELETE FROM processed_events WHERE processed_at < NOW() - INTERVAL '30 days'`) once events are older than the broker's retention window so Redpanda cannot redeliver them.
+- **Manually Publish a Test Event for Debugging (`rpk`):**
+  ```bash
+  # Inspect notifications created by the notifier
+  docker exec -it shopstream-postgres psql -U shopstream -d shopstream -c "SELECT id, order_id, user_id, channel, status, sent_at FROM notifications ORDER BY sent_at DESC LIMIT 10;"
+
+  # Manually produce a synthetic OrderCreated event (replace ORDER_ID and USER_ID with existing UUIDs from orders/users)
+  EVENT_ID=$(uuidgen)
+  printf '%s\n' "{\"id\":\"$ORDER_ID\",\"user_id\":\"$USER_ID\",\"items\":[],\"total_amount_cents\":1000,\"status\":\"pending\",\"created_at\":\"2026-12-14T00:00:00Z\"}" | \
+    docker exec -i shopstream-redpanda rpk topic produce shopstream.orders.created \
+      -k "$ORDER_ID" \
+      -H "event_id:$EVENT_ID" \
+      -H "event_type:OrderCreated"
+  ```

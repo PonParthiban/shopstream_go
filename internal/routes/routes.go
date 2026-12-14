@@ -34,6 +34,7 @@ func SetupRouter(
 	userHandler *handlers.UserHandler,
 	orderHandler *handlers.OrderHandler,
 	inventoryHandler *handlers.InventoryHandler,
+	notificationHandler *handlers.NotificationHandler,
 	opts ...RouterOption,
 ) *gin.Engine {
 	var cfg routerOptions
@@ -93,6 +94,12 @@ func SetupRouter(
 		{
 			inventory.GET("/:product_id", inventoryHandler.GetByProductID)
 			inventory.PATCH("/:product_id", inventoryHandler.SetStock)
+		}
+
+		notifications := api.Group("/notifications")
+		notifications.Use(authRequired)
+		{
+			notifications.GET("", notificationHandler.List)
 		}
 	}
 

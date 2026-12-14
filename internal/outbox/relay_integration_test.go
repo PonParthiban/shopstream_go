@@ -61,7 +61,7 @@ func setupOutboxIntegrationDeps(t *testing.T) (*pgxpool.Pool, []string) {
 	require.NoError(t, err)
 	t.Cleanup(pool.Close)
 
-	_, err = pool.Exec(ctx, "TRUNCATE TABLE outbox_events, order_items, orders, products, users CASCADE")
+	_, err = pool.Exec(ctx, "TRUNCATE TABLE notifications, processed_events, outbox_events, order_items, orders, products, users CASCADE")
 	require.NoError(t, err)
 
 	brokersRaw := strings.TrimSpace(os.Getenv("REDPANDA_BROKERS"))

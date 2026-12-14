@@ -44,6 +44,7 @@ func TestProtectedRoutes_SucceedWithoutHeaderWhenAuthDisabled(t *testing.T) {
 		handlers.NewUserHandler(userService),
 		handlers.NewOrderHandler(orderService),
 		handlers.NewInventoryHandler(inventoryService),
+		handlers.NewNotificationHandler(services.NewNotificationService(repository.NewInMemoryNotificationRepository())),
 		routes.WithAuthDisabled(true),
 	)
 

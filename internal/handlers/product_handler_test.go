@@ -30,20 +30,23 @@ func setupTestRouter() (*gin.Engine, services.TokenService) {
 	productRepo := repository.NewInMemoryProductRepository()
 	userRepo := repository.NewInMemoryUserRepository()
 	orderRepo := repository.NewInMemoryOrderRepository()
+	notificationRepo := repository.NewInMemoryNotificationRepository()
 
 	tokenService := services.NewJWTTokenService(testHandlerJWTSecret, time.Hour)
 	productService := services.NewProductService(productRepo)
 	userService := services.NewUserService(userRepo, tokenService)
 	orderService := services.NewOrderService(orderRepo, productRepo)
 	inventoryService := services.NewInventoryService(productRepo)
+	notificationService := services.NewNotificationService(notificationRepo)
 
 	healthHandler := handlers.NewHealthHandler()
 	productHandler := handlers.NewProductHandler(productService)
 	userHandler := handlers.NewUserHandler(userService)
 	orderHandler := handlers.NewOrderHandler(orderService)
 	inventoryHandler := handlers.NewInventoryHandler(inventoryService)
+	notificationHandler := handlers.NewNotificationHandler(notificationService)
 
-	router := routes.SetupRouter(logger, tokenService, healthHandler, productHandler, userHandler, orderHandler, inventoryHandler)
+	router := routes.SetupRouter(logger, tokenService, healthHandler, productHandler, userHandler, orderHandler, inventoryHandler, notificationHandler)
 	return router, tokenService
 }
 

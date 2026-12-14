@@ -42,6 +42,7 @@ func TestSeedDevUser_GetMeReturns200WhenAuthDisabled(t *testing.T) {
 		handlers.NewUserHandler(services.NewUserService(userRepo, tokenService)),
 		handlers.NewOrderHandler(services.NewOrderService(orderRepo, productRepo)),
 		handlers.NewInventoryHandler(services.NewInventoryService(productRepo)),
+		handlers.NewNotificationHandler(services.NewNotificationService(repository.NewInMemoryNotificationRepository())),
 		routes.WithAuthDisabled(true),
 	)
 
