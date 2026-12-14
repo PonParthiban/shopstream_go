@@ -1,6 +1,6 @@
-# ShopStream Go Platform (Phase 4 – Notification Service)
+# ShopStream Go Platform (Phase 5 – ClickHouse Analytics Consumer)
 
-ShopStream is an event-driven e-commerce platform backend written in Go with Gin, PostgreSQL (`pgx/v5`), and Redpanda (`franz-go`). Phase 4 adds a standalone notification consumer binary (`cmd/notifier`) with transactional event deduplication (`processed_events`) and notification persistence (`notifications`), plus `GET /api/notifications` on the REST API.
+ShopStream is an event-driven e-commerce platform written in Go with Gin, PostgreSQL (`pgx/v5`), Redpanda (`franz-go`), and ClickHouse (`clickhouse-go/v2`). Phase 5 adds an independent batched analytics consumer (`cmd/analytics`) reading `shopstream.orders.created` and writing order lifecycle item events into `shopstream_analytics.order_item_events`.
 
 ## Architecture
 
@@ -8,13 +8,15 @@ ShopStream is an event-driven e-commerce platform backend written in Go with Gin
 shopstream-go/
 ├── cmd/
 │   ├── api/main.go               # API server: HTTP endpoints, outbox relay worker, graceful shutdown
-│   └── notifier/main.go          # Standalone notification consumer binary (shopstream-notifications)
-├── migrations/                   # Numbered up/down SQL migrations + go:embed FS
+│   ├── notifier/main.go          # Standalone notification consumer binary (shopstream-notifications)
+│   └── analytics/main.go         # Standalone ClickHouse analytics consumer binary (shopstream-analytics)
+├── migrations/                   # Numbered Postgres SQL migrations + migrations/clickhouse/*.sql
 ├── internal/
-│   ├── config/                   # Env var loading & validation (API and Notifier configs)
+│   ├── config/                   # Env var loading & validation (API, Notifier, Analytics configs)
 │   ├── models/                   # Domain entities, DTOs, outbox & notification models
 │   ├── outbox/                   # Kafka/Redpanda publisher (franz-go) and outbox relay worker
 │   ├── notifier/                 # Kafka consumer, LogNotifier, and Postgres dedup repository
+│   ├── analytics/                # Batched ClickHouse consumer, native writer, and schema DDL
 │   ├── repository/               # Repository interfaces, pgx Postgres stores, and in-memory stores (unit tests)
 │   ├── services/                 # Business logic, validation, typed errors, JWT service
 │   ├── middleware/               # Request logging (slog), JSON panic recovery, JWT auth + dev bypass
@@ -60,6 +62,14 @@ Copy `.env.example` or export variables directly:
 | `OUTBOX_POLL_INTERVAL` | No | `1s` | Poll interval for the background outbox relay worker (API) |
 | `NOTIFIER_CONSUMER_GROUP` | No | `shopstream-notifications` | Kafka consumer group ID (`cmd/notifier`) |
 | `NOTIFIER_TOPIC` | No | `shopstream.orders.created` | Topic consumed by `cmd/notifier` |
+| `CLICKHOUSE_ADDR` | No | `localhost:19000` | ClickHouse native protocol host:port (`cmd/analytics`) |
+| `CLICKHOUSE_DB` | No | `shopstream_analytics` | ClickHouse analytics database name |
+| `CLICKHOUSE_USER` | No | `shopstream` | ClickHouse username |
+| `CLICKHOUSE_PASSWORD` | No | `shopstream_dev_password` | ClickHouse password |
+| `ANALYTICS_CONSUMER_GROUP` | No | `shopstream-analytics` | Kafka consumer group ID (`cmd/analytics`) |
+| `ANALYTICS_TOPIC` | No | `shopstream.orders.created` | Topic consumed by `cmd/analytics` |
+| `ANALYTICS_BATCH_SIZE` | No | `100` | Flush threshold in Kafka messages (`cmd/analytics`) |
+| `ANALYTICS_BATCH_INTERVAL` | No | `2s` | Max buffer window before flushing (`cmd/analytics`) |
 | `JWT_SECRET` | **Yes** | — | HS256 signing secret (minimum 32 characters) |
 | `JWT_EXPIRY` | No | `24h` | JWT lifetime duration (positive Go duration) |
 | `AUTH_DISABLED` | No | `false` | Local testing only: bypass JWT auth and seed/inject dummy dev user (`00000000-0000-0000-0000-000000000001`). Never enable in production. |
@@ -97,9 +107,14 @@ make run
 make run-notifier
 # or: go run ./cmd/notifier
 
-# 6. Build binaries
+# 6. In a third terminal, run the standalone ClickHouse Analytics consumer
+make run-analytics
+# or: go run ./cmd/analytics
+
+# 7. Build all binaries
 make build
 make build-notifier
+make build-analytics
 
 # 5. Build the binary
 make build
@@ -315,12 +330,77 @@ curl -s http://localhost:8080/api/orders
   kcat -b localhost:19092 -t shopstream.orders.created -C -o beginning -f 'Key=%k Headers=%h Value=%s\n'
   ```
 
-## Phase 5 Readiness (ClickHouse Analytics Consumer)
+## Delivery Guarantees Across Services
 
-When building the Phase 5 ClickHouse analytics consumer:
-1. **Independent Consumer Group:** Subscribe to `shopstream.orders.created` using its own consumer group (e.g., `shopstream-analytics`) so analytics reads every lifecycle event (`OrderCreated`, `OrderPaid`, `OrderShipped`, `OrderCancelled`) independently from `shopstream-notifications`.
-2. **Lifecycle Status Tracking:** Because the `orders_events` ClickHouse table records `status` at event time (alongside `total_amount_cents`, `items`, `created_at`), all four lifecycle events populate it cleanly with no schema changes required, enabling queries such as average time from placed (`pending`) to `shipped`.
-3. **Host Ports:** Phase 5 ClickHouse will bind host ports `18123` (HTTP) and `19000` (Native) on `shopstream-net` with explicit volume `shopstream-clickhouse-data`.
+ShopStream intentionally uses three different delivery postures across its producer and independent consumer groups on `shopstream.orders.created`:
+
+| Component | Consumer Group / Role | Delivery Guarantee | Mechanism & Tradeoff |
+| --- | --- | --- | --- |
+| **Outbox Relay (`cmd/api`)** | Publisher to Kafka | **At-least-once** | Reads `outbox_events WHERE published_at IS NULL`, produces synchronously, then sets `published_at`. Crash after produce before `UPDATE` re-publishes once. |
+| **Notifier (`cmd/notifier`)** | `shopstream-notifications` | **Exactly-once DB persistence** | Inserts `processed_events` (`ON CONFLICT DO NOTHING`) + `notifications` in one Postgres transaction, committing Kafka offsets only afterward. |
+| **Analytics (`cmd/analytics`)** | `shopstream-analytics` | **Best-effort batched (at-least-once)** | Buffers up to `ANALYTICS_BATCH_SIZE` or `ANALYTICS_BATCH_INTERVAL`, inserts via native `PrepareBatch`, and commits Kafka offsets only after `batch.Send()`. A crash after ClickHouse insert and before offset commit (or partial failure retry) can produce occasional duplicate rows, which is accepted for OLAP analytics. |
+
+## ClickHouse Analytics (`cmd/analytics`) Operations & Example Queries
+
+- **Schema Initialization:** `migrations/clickhouse/001_create_order_item_events.sql` runs automatically via `/docker-entrypoint-initdb.d` on first container boot, and `cmd/analytics` also runs `EnsureSchema` idempotently on startup (or manually via `make clickhouse-schema`).
+- **Manually Querying ClickHouse (`clickhouse-client`):**
+  ```bash
+  docker exec -it shopstream-clickhouse clickhouse-client --user shopstream --password shopstream_dev_password --database shopstream_analytics
+  ```
+- **Example Analytical Queries:**
+  ```sql
+  -- 1. Daily revenue (cents) from newly placed orders
+  SELECT
+      toDate(created_at) AS day,
+      countDistinct(order_id) AS orders_placed,
+      sum(line_total_cents) AS gross_revenue_cents
+  FROM shopstream_analytics.order_item_events
+  WHERE event_type = 'OrderCreated'
+  GROUP BY day
+  ORDER BY day DESC;
+
+  -- 2. Top products by quantity sold
+  SELECT
+      product_id,
+      sum(quantity) AS units_sold,
+      sum(line_total_cents) AS revenue_cents
+  FROM shopstream_analytics.order_item_events
+  WHERE event_type = 'OrderCreated'
+  GROUP BY product_id
+  ORDER BY units_sold DESC
+  LIMIT 10;
+
+  -- 3. Orders and spend per customer
+  SELECT
+      user_id,
+      countDistinct(order_id) AS total_orders,
+      sum(line_total_cents) AS total_spend_cents
+  FROM shopstream_analytics.order_item_events
+  WHERE event_type = 'OrderCreated'
+  GROUP BY user_id
+  ORDER BY total_spend_cents DESC;
+
+  -- 4. Average time (seconds) from OrderCreated to OrderShipped
+  SELECT
+      avg(dateDiff('second', created_time, shipped_time)) AS avg_seconds_to_ship
+  FROM (
+      SELECT
+          order_id,
+          minIf(event_time, event_type = 'OrderCreated') AS created_time,
+          maxIf(event_time, event_type = 'OrderShipped') AS shipped_time
+      FROM shopstream_analytics.order_item_events
+      GROUP BY order_id
+      HAVING created_time > toDateTime64('1970-01-01 00:00:00', 3, 'UTC')
+         AND shipped_time >= created_time
+  );
+  ```
+
+## Phase 6 Readiness (End-to-End Verification & Wrap-Up)
+
+Phase 6 should validate the entire multi-service pipeline running concurrently (`cmd/api` + `cmd/notifier` + `cmd/analytics` + Postgres + Redpanda + ClickHouse):
+1. Register/login, create products, place orders, and drive transitions (`create -> pay -> ship` and `create -> cancel`).
+2. Confirm atomic Postgres state (`products.stock`, `orders.status`, `outbox_events.published_at`, `processed_events`, `notifications`) and `GET /api/notifications`.
+3. Confirm Redpanda delivery (`shopstream.orders.created`) and ClickHouse OLAP ingestion (`shopstream_analytics.order_item_events`) across both independent consumer groups (`shopstream-notifications` and `shopstream-analytics`) plus graceful shutdown under `SIGINT`/`SIGTERM`.
 
 ## Notification Service (`cmd/notifier`) Operations & Debugging
 

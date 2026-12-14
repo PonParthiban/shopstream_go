@@ -93,6 +93,32 @@ services:
     networks:
       - shopstream-net
 
+  shopstream-clickhouse:
+    image: clickhouse/clickhouse-server:latest
+    container_name: shopstream-clickhouse
+    environment:
+      CLICKHOUSE_DB: ${CLICKHOUSE_DB:-shopstream_analytics}
+      CLICKHOUSE_USER: ${CLICKHOUSE_USER:-shopstream}
+      CLICKHOUSE_PASSWORD: ${CLICKHOUSE_PASSWORD:-shopstream_dev_password}
+      CLICKHOUSE_DEFAULT_ACCESS_MANAGEMENT: "1"
+    ports:
+      - "18123:8123"
+      - "19000:9000"
+    volumes:
+      - shopstream-clickhouse-data:/var/lib/clickhouse
+      - ./migrations/clickhouse:/docker-entrypoint-initdb.d:ro
+    networks:
+      - shopstream-net
+    healthcheck:
+      test:
+        [
+          "CMD-SHELL",
+          "clickhouse-client --user ${CLICKHOUSE_USER:-shopstream} --password ${CLICKHOUSE_PASSWORD:-shopstream_dev_password} --query 'SELECT 1'",
+        ]
+      interval: 5s
+      timeout: 5s
+      retries: 15
+
 networks:
   shopstream-net:
     name: shopstream-net
@@ -103,3 +129,5 @@ volumes:
     name: shopstream-pg-data
   shopstream-redpanda-data:
     name: shopstream-redpanda-data
+  shopstream-clickhouse-data:
+    name: shopstream-clickhouse-data
