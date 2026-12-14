@@ -124,3 +124,109 @@ func TestOrderEndpoints_FullFlowAndIsolation(t *testing.T) {
 	router.ServeHTTP(emptyRec, emptyReq)
 	assert.Equal(t, http.StatusUnprocessableEntity, emptyRec.Code)
 }
+
+func TestOrderEndpoints_TransitionsOwnershipAndValidation(t *testing.T) {
+	router, tokenSvc := setupTestRouter()
+
+	userAToken := issueTestToken(t, tokenSvc)
+	userBToken := issueTestToken(t, tokenSvc)
+
+	// Create product with stock 10
+	prodReq := httptest.NewRequest(http.MethodPost, "/api/products", bytes.NewBufferString(
+		`{"name":"Router","price_cents":12000,"stock":10,"category":"Networking"}`,
+	))
+	prodReq.Header.Set("Content-Type", "application/json")
+	prodReq.Header.Set("Authorization", "Bearer "+userAToken)
+	prodRec := httptest.NewRecorder()
+	router.ServeHTTP(prodRec, prodReq)
+	require.Equal(t, http.StatusCreated, prodRec.Code)
+
+	var prodEnv struct {
+		Data models.Product `json:"data"`
+	}
+	require.NoError(t, json.Unmarshal(prodRec.Body.Bytes(), &prodEnv))
+
+	createOrder := func() models.Order {
+		req := httptest.NewRequest(http.MethodPost, "/api/orders", bytes.NewBufferString(
+			fmt.Sprintf(`{"items":[{"product_id":"%s","quantity":1}]}`, prodEnv.Data.ID),
+		))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Authorization", "Bearer "+userAToken)
+		rec := httptest.NewRecorder()
+		router.ServeHTTP(rec, req)
+		require.Equal(t, http.StatusCreated, rec.Code)
+
+		var env struct {
+			Data models.Order `json:"data"`
+		}
+		require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &env))
+		return env.Data
+	}
+
+	postTransition := func(orderID, action, token string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodPost, fmt.Sprintf("/api/orders/%s/%s", orderID, action), nil)
+		if token != "" {
+			req.Header.Set("Authorization", "Bearer "+token)
+		}
+		rec := httptest.NewRecorder()
+		router.ServeHTTP(rec, req)
+		return rec
+	}
+
+	order1 := createOrder()
+
+	// Unauthenticated -> 401
+	assert.Equal(t, http.StatusUnauthorized, postTransition(order1.ID.String(), "pay", "").Code)
+
+	// Invalid UUID -> 400
+	assert.Equal(t, http.StatusBadRequest, postTransition("not-a-uuid", "pay", userAToken).Code)
+
+	// User B cannot transition User A's order -> 404 (not 403)
+	assert.Equal(t, http.StatusNotFound, postTransition(order1.ID.String(), "pay", userBToken).Code)
+	assert.Equal(t, http.StatusNotFound, postTransition(order1.ID.String(), "ship", userBToken).Code)
+	assert.Equal(t, http.StatusNotFound, postTransition(order1.ID.String(), "cancel", userBToken).Code)
+
+	// Ship while pending -> 409 INVALID_ORDER_TRANSITION
+	invalidShipRec := postTransition(order1.ID.String(), "ship", userAToken)
+	assert.Equal(t, http.StatusConflict, invalidShipRec.Code)
+	var errResp models.ErrorResponse
+	require.NoError(t, json.Unmarshal(invalidShipRec.Body.Bytes(), &errResp))
+	assert.Equal(t, "INVALID_ORDER_TRANSITION", errResp.Error.Code)
+
+	// Pay -> 200 (paid)
+	payRec := postTransition(order1.ID.String(), "pay", userAToken)
+	require.Equal(t, http.StatusOK, payRec.Code)
+	var payEnv struct {
+		Success bool         `json:"success"`
+		Data    models.Order `json:"data"`
+	}
+	require.NoError(t, json.Unmarshal(payRec.Body.Bytes(), &payEnv))
+	assert.True(t, payEnv.Success)
+	assert.Equal(t, models.OrderStatusPaid, payEnv.Data.Status)
+
+	// Pay again -> 409
+	assert.Equal(t, http.StatusConflict, postTransition(order1.ID.String(), "pay", userAToken).Code)
+
+	// Ship -> 200 (shipped)
+	shipRec := postTransition(order1.ID.String(), "ship", userAToken)
+	require.Equal(t, http.StatusOK, shipRec.Code)
+	var shipEnv struct {
+		Data models.Order `json:"data"`
+	}
+	require.NoError(t, json.Unmarshal(shipRec.Body.Bytes(), &shipEnv))
+	assert.Equal(t, models.OrderStatusShipped, shipEnv.Data.Status)
+
+	// Terminal state shipped -> cancel returns 409
+	assert.Equal(t, http.StatusConflict, postTransition(order1.ID.String(), "cancel", userAToken).Code)
+
+	// Order 2: pending -> cancel -> 200, then pay -> 409
+	order2 := createOrder()
+	cancelRec := postTransition(order2.ID.String(), "cancel", userAToken)
+	require.Equal(t, http.StatusOK, cancelRec.Code)
+	var cancelEnv struct {
+		Data models.Order `json:"data"`
+	}
+	require.NoError(t, json.Unmarshal(cancelRec.Body.Bytes(), &cancelEnv))
+	assert.Equal(t, models.OrderStatusCancelled, cancelEnv.Data.Status)
+	assert.Equal(t, http.StatusConflict, postTransition(order2.ID.String(), "pay", userAToken).Code)
+}

@@ -87,6 +87,9 @@ func SetupRouter(
 			orders.POST("", orderHandler.Create)
 			orders.GET("", orderHandler.List)
 			orders.GET("/:id", orderHandler.GetByID)
+			orders.POST("/:id/pay", orderHandler.Pay)
+			orders.POST("/:id/ship", orderHandler.Ship)
+			orders.POST("/:id/cancel", orderHandler.Cancel)
 		}
 
 		inventory := api.Group("/inventory")

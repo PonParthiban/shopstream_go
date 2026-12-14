@@ -79,10 +79,21 @@ func (r *PostgresOrderRepository) Create(ctx context.Context, order *models.Orde
 }
 
 func (r *PostgresOrderRepository) GetByIDAndUser(ctx context.Context, id, userID uuid.UUID) (*models.Order, error) {
-	const orderQuery = `
+	return r.getByIDAndUser(ctx, id, userID, false)
+}
+
+func (r *PostgresOrderRepository) GetByIDAndUserForUpdate(ctx context.Context, id, userID uuid.UUID) (*models.Order, error) {
+	return r.getByIDAndUser(ctx, id, userID, true)
+}
+
+func (r *PostgresOrderRepository) getByIDAndUser(ctx context.Context, id, userID uuid.UUID, forUpdate bool) (*models.Order, error) {
+	orderQuery := `
 		SELECT id, user_id, total_amount_cents, status, created_at
 		FROM orders
 		WHERE id = $1 AND user_id = $2`
+	if forUpdate {
+		orderQuery += " FOR UPDATE"
+	}
 
 	q := querierFromContext(ctx, r.pool)
 	var order models.Order
@@ -124,6 +135,32 @@ func (r *PostgresOrderRepository) GetByIDAndUser(ctx context.Context, id, userID
 	}
 
 	return &order, nil
+}
+
+func (r *PostgresOrderRepository) UpdateStatus(ctx context.Context, id, userID uuid.UUID, expectedFrom, newStatus models.OrderStatus) error {
+	const query = `
+		UPDATE orders
+		SET status = $4
+		WHERE id = $1 AND user_id = $2 AND status = $3`
+
+	q := querierFromContext(ctx, r.pool)
+	tag, err := q.Exec(ctx, query, id, userID, string(expectedFrom), string(newStatus))
+	if err != nil {
+		return mapPGError(err)
+	}
+	if tag.RowsAffected() == 0 {
+		// Distinguish non-existent/other-user order (404) from concurrent status change (409).
+		var exists bool
+		const existsQuery = `SELECT EXISTS(SELECT 1 FROM orders WHERE id = $1 AND user_id = $2)`
+		if err := q.QueryRow(ctx, existsQuery, id, userID).Scan(&exists); err != nil {
+			return mapPGError(err)
+		}
+		if !exists {
+			return ErrNotFound
+		}
+		return ErrConflict
+	}
+	return nil
 }
 
 func (r *PostgresOrderRepository) ListByUser(ctx context.Context, userID uuid.UUID, limit, offset int) ([]models.Order, error) {

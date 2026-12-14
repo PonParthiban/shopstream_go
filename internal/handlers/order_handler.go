@@ -1,12 +1,14 @@
 package handlers
 
 import (
+	"context"
 	"net/http"
 
 	"github.com/PonParthiban/shopstream-go/internal/middleware"
 	"github.com/PonParthiban/shopstream-go/internal/models"
 	"github.com/PonParthiban/shopstream-go/internal/services"
 	"github.com/gin-gonic/gin"
+	"github.com/google/uuid"
 )
 
 // OrderHandler handles HTTP requests for customer orders.
@@ -78,6 +80,45 @@ func (h *OrderHandler) GetByID(c *gin.Context) {
 	}
 
 	order, err := h.service.GetByID(c.Request.Context(), orderID, userID)
+	if err != nil {
+		HandleError(c, err)
+		return
+	}
+
+	RespondSuccess(c, http.StatusOK, order)
+}
+
+// Pay handles POST /api/orders/:id/pay.
+func (h *OrderHandler) Pay(c *gin.Context) {
+	h.transition(c, h.service.Pay)
+}
+
+// Ship handles POST /api/orders/:id/ship.
+func (h *OrderHandler) Ship(c *gin.Context) {
+	h.transition(c, h.service.Ship)
+}
+
+// Cancel handles POST /api/orders/:id/cancel.
+func (h *OrderHandler) Cancel(c *gin.Context) {
+	h.transition(c, h.service.Cancel)
+}
+
+func (h *OrderHandler) transition(
+	c *gin.Context,
+	fn func(context.Context, uuid.UUID, uuid.UUID) (*models.Order, error),
+) {
+	userID, ok := middleware.UserIDFromContext(c)
+	if !ok {
+		RespondError(c, http.StatusUnauthorized, "UNAUTHORIZED", "authentication required")
+		return
+	}
+
+	orderID, ok := ParseUUIDParam(c, "id")
+	if !ok {
+		return
+	}
+
+	order, err := fn(c.Request.Context(), orderID, userID)
 	if err != nil {
 		HandleError(c, err)
 		return

@@ -152,3 +152,36 @@ func TestRelayWorker_RunRespectsGracefulShutdownAndBackoff(t *testing.T) {
 		t.Fatal("relay worker did not shut down cleanly after context cancellation")
 	}
 }
+
+func TestRelayWorker_RoutesAllOrderLifecycleEvents(t *testing.T) {
+	ctx := context.Background()
+	repo := repository.NewInMemoryOutboxRepository()
+	pub := &stubPublisher{}
+	worker := NewRelayWorker(repo, pub, slog.New(slog.NewJSONHandler(&bytes.Buffer{}, nil)), 50*time.Millisecond)
+
+	orderID := uuid.New()
+	eventTypes := []string{
+		models.OutboxEventOrderCreated,
+		models.OutboxEventOrderPaid,
+		models.OutboxEventOrderShipped,
+		models.OutboxEventOrderCancelled,
+	}
+	for i, et := range eventTypes {
+		require.NoError(t, repo.Insert(ctx, &models.OutboxEvent{
+			ID:            uuid.New(),
+			AggregateType: models.OutboxAggregateOrder,
+			AggregateID:   orderID,
+			EventType:     et,
+			Payload:       []byte(`{"id":"` + orderID.String() + `"}`),
+			CreatedAt:     time.Now().UTC().Add(time.Duration(i) * time.Millisecond),
+		}))
+	}
+
+	require.NoError(t, worker.PollOnce(ctx))
+	msgs := pub.snapshot()
+	require.Len(t, msgs, len(eventTypes))
+	for i, et := range eventTypes {
+		assert.Equal(t, TopicOrdersCreated, msgs[i].topic)
+		assert.Equal(t, et, msgs[i].headers["event_type"])
+	}
+}

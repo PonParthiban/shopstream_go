@@ -13,6 +13,8 @@ import (
 type OrderRepository interface {
 	Create(ctx context.Context, order *models.Order) error
 	GetByIDAndUser(ctx context.Context, id, userID uuid.UUID) (*models.Order, error)
+	GetByIDAndUserForUpdate(ctx context.Context, id, userID uuid.UUID) (*models.Order, error)
+	UpdateStatus(ctx context.Context, id, userID uuid.UUID, expectedFrom, newStatus models.OrderStatus) error
 	ListByUser(ctx context.Context, userID uuid.UUID, limit, offset int) ([]models.Order, error)
 }
 
@@ -63,6 +65,30 @@ func (r *InMemoryOrderRepository) GetByIDAndUser(ctx context.Context, id, userID
 	}
 	copyOrder := cloneOrder(&order)
 	return &copyOrder, nil
+}
+
+func (r *InMemoryOrderRepository) GetByIDAndUserForUpdate(ctx context.Context, id, userID uuid.UUID) (*models.Order, error) {
+	return r.GetByIDAndUser(ctx, id, userID)
+}
+
+func (r *InMemoryOrderRepository) UpdateStatus(ctx context.Context, id, userID uuid.UUID, expectedFrom, newStatus models.OrderStatus) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	order, ok := r.orders[id]
+	if !ok || order.UserID != userID {
+		return ErrNotFound
+	}
+	if order.Status != expectedFrom {
+		return ErrConflict
+	}
+	order.Status = newStatus
+	r.orders[id] = order
+	return nil
 }
 
 func (r *InMemoryOrderRepository) ListByUser(ctx context.Context, userID uuid.UUID, limit, offset int) ([]models.Order, error) {

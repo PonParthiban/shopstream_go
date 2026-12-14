@@ -40,7 +40,7 @@ func run(logger *slog.Logger) error {
 	notificationRepo := repository.NewPostgresNotificationRepository(pool)
 	txManager := repository.NewPostgresTransactor(pool)
 	logNotifier := notifier.NewLogNotifier(logger)
-	handler := notifier.NewOrderCreatedHandler(dedupRepo, notificationRepo, txManager, logNotifier, logger)
+	handler := notifier.NewOrderEventHandler(dedupRepo, notificationRepo, txManager, logNotifier, logger)
 
 	consumer, err := notifier.NewConsumer(cfg.RedpandaBrokers, cfg.ConsumerGroup, cfg.Topic, handler, logger)
 	if err != nil {

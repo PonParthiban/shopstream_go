@@ -122,7 +122,7 @@ func seedOrderInPostgres(t *testing.T, pool *pgxpool.Pool) models.Order {
 	return order
 }
 
-func createTempTopicAndPublish(t *testing.T, brokers []string, topic string, eventID uuid.UUID, order models.Order, count int) {
+func createTempTopicAndPublishWithType(t *testing.T, brokers []string, topic string, eventID uuid.UUID, eventType string, order models.Order, count int) {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
@@ -150,12 +150,16 @@ func createTempTopicAndPublish(t *testing.T, brokers []string, topic string, eve
 			Value: payload,
 			Headers: []kgo.RecordHeader{
 				{Key: "event_id", Value: []byte(eventID.String())},
-				{Key: "event_type", Value: []byte(models.OutboxEventOrderCreated)},
+				{Key: "event_type", Value: []byte(eventType)},
 				{Key: "aggregate_type", Value: []byte(models.OutboxAggregateOrder)},
 			},
 		}
 		require.NoError(t, client.ProduceSync(ctx, rec).FirstErr())
 	}
+}
+
+func createTempTopicAndPublish(t *testing.T, brokers []string, topic string, eventID uuid.UUID, order models.Order, count int) {
+	createTempTopicAndPublishWithType(t, brokers, topic, eventID, models.OutboxEventOrderCreated, order, count)
 }
 
 func consumeUntilProcessed(t *testing.T, consumer *Consumer, targetCount int) {
@@ -189,7 +193,7 @@ func TestConsumer_EndToEndDedupAndCrashRecovery_Integration(t *testing.T) {
 
 		var logBuf bytes.Buffer
 		logger := slog.New(slog.NewJSONHandler(&logBuf, nil))
-		handler := NewOrderCreatedHandler(dedupRepo, notifRepo, txManager, NewLogNotifier(logger), logger)
+		handler := NewOrderEventHandler(dedupRepo, notifRepo, txManager, NewLogNotifier(logger), logger)
 
 		consumer, err := NewConsumer(brokers, group, topic, handler, logger)
 		require.NoError(t, err)
@@ -219,7 +223,7 @@ func TestConsumer_EndToEndDedupAndCrashRecovery_Integration(t *testing.T) {
 		createTempTopicAndPublish(t, brokers, topic, eventID, order, 2)
 
 		logger := slog.New(slog.NewJSONHandler(&bytes.Buffer{}, nil))
-		handler := NewOrderCreatedHandler(dedupRepo, notifRepo, txManager, NewLogNotifier(logger), logger)
+		handler := NewOrderEventHandler(dedupRepo, notifRepo, txManager, NewLogNotifier(logger), logger)
 
 		consumer, err := NewConsumer(brokers, group, topic, handler, logger)
 		require.NoError(t, err)
@@ -241,7 +245,7 @@ func TestConsumer_EndToEndDedupAndCrashRecovery_Integration(t *testing.T) {
 		createTempTopicAndPublish(t, brokers, topic, eventID, order, 1)
 
 		logger := slog.New(slog.NewJSONHandler(&bytes.Buffer{}, nil))
-		handler := NewOrderCreatedHandler(dedupRepo, notifRepo, txManager, NewLogNotifier(logger), logger)
+		handler := NewOrderEventHandler(dedupRepo, notifRepo, txManager, NewLogNotifier(logger), logger)
 
 		// Consumer 1 processes the message into Postgres, then closes WITHOUT committing offsets (simulated crash).
 		rawConsumer1, err := kgo.NewClient(
@@ -294,7 +298,7 @@ func TestConsumer_EndToEndDedupAndCrashRecovery_Integration(t *testing.T) {
 
 		eventID := uuid.New()
 		logger := slog.New(slog.NewJSONHandler(&bytes.Buffer{}, nil))
-		handler := NewOrderCreatedHandler(dedupRepo, notifRepo, txManager, NewLogNotifier(logger), logger)
+		handler := NewOrderEventHandler(dedupRepo, notifRepo, txManager, NewLogNotifier(logger), logger)
 
 		err = handler.Handle(ctx, map[string]string{"event_id": eventID.String()}, payload)
 		require.Error(t, err)
@@ -302,5 +306,39 @@ func TestConsumer_EndToEndDedupAndCrashRecovery_Integration(t *testing.T) {
 		var dedupCount int
 		require.NoError(t, pool.QueryRow(ctx, "SELECT COUNT(*) FROM processed_events WHERE event_id = $1", eventID).Scan(&dedupCount))
 		assert.Equal(t, 0, dedupCount, "processed_events must roll back when notification insert fails")
+	})
+
+	t.Run("OrderPaid and OrderShipped events branch to distinct notification messages", func(t *testing.T) {
+		order := seedOrderInPostgres(t, pool)
+		topic := "shopstream.orders.created.it." + uuid.NewString()[:8]
+		group := "shopstream-notifications-it-" + uuid.NewString()[:8]
+
+		paidOrder := order
+		paidOrder.Status = models.OrderStatusPaid
+		createTempTopicAndPublishWithType(t, brokers, topic, uuid.New(), models.OutboxEventOrderPaid, paidOrder, 1)
+
+		shippedOrder := order
+		shippedOrder.Status = models.OrderStatusShipped
+		createTempTopicAndPublishWithType(t, brokers, topic, uuid.New(), models.OutboxEventOrderShipped, shippedOrder, 1)
+
+		logger := slog.New(slog.NewJSONHandler(&bytes.Buffer{}, nil))
+		handler := NewOrderEventHandler(dedupRepo, notifRepo, txManager, NewLogNotifier(logger), logger)
+		consumer, err := NewConsumer(brokers, group, topic, handler, logger)
+		require.NoError(t, err)
+		defer consumer.Close()
+
+		consumeUntilProcessed(t, consumer, 2)
+
+		notifs, err := notifRepo.ListByUser(ctx, order.UserID, 10, 0)
+		require.NoError(t, err)
+		require.Len(t, notifs, 2)
+
+		var messages []string
+		for _, n := range notifs {
+			messages = append(messages, n.Message)
+		}
+		joined := strings.Join(messages, " | ")
+		assert.Contains(t, joined, "payment received for order "+order.ID.String())
+		assert.Contains(t, joined, "has shipped")
 	})
 }

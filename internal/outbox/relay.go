@@ -144,7 +144,10 @@ func (w *RelayWorker) PollOnce(ctx context.Context) error {
 
 func topicForEvent(ev models.OutboxEvent) (string, error) {
 	switch ev.EventType {
-	case models.OutboxEventOrderCreated:
+	case models.OutboxEventOrderCreated,
+		models.OutboxEventOrderPaid,
+		models.OutboxEventOrderShipped,
+		models.OutboxEventOrderCancelled:
 		return TopicOrdersCreated, nil
 	default:
 		return "", fmt.Errorf("unsupported event type %q", ev.EventType)

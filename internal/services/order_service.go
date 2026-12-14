@@ -23,6 +23,9 @@ type OrderService interface {
 	Create(ctx context.Context, userID uuid.UUID, req models.CreateOrderRequest) (*models.Order, error)
 	GetByID(ctx context.Context, id, userID uuid.UUID) (*models.Order, error)
 	ListByUser(ctx context.Context, userID uuid.UUID, limit, offset int) ([]models.Order, error)
+	Pay(ctx context.Context, id, userID uuid.UUID) (*models.Order, error)
+	Ship(ctx context.Context, id, userID uuid.UUID) (*models.Order, error)
+	Cancel(ctx context.Context, id, userID uuid.UUID) (*models.Order, error)
 }
 
 type orderService struct {
@@ -199,6 +202,98 @@ func (s *orderService) ListByUser(ctx context.Context, userID uuid.UUID, limit, 
 	}
 
 	return s.orderRepo.ListByUser(ctx, userID, limit, offset)
+}
+
+func (s *orderService) Pay(ctx context.Context, id, userID uuid.UUID) (*models.Order, error) {
+	return s.transitionStatus(ctx, id, userID, models.OrderStatusPaid)
+}
+
+func (s *orderService) Ship(ctx context.Context, id, userID uuid.UUID) (*models.Order, error) {
+	return s.transitionStatus(ctx, id, userID, models.OrderStatusShipped)
+}
+
+func (s *orderService) Cancel(ctx context.Context, id, userID uuid.UUID) (*models.Order, error) {
+	return s.transitionStatus(ctx, id, userID, models.OrderStatusCancelled)
+}
+
+func (s *orderService) transitionStatus(ctx context.Context, id, userID uuid.UUID, targetStatus models.OrderStatus) (*models.Order, error) {
+	if userID == uuid.Nil {
+		return nil, NewUnauthorizedError("authentication required")
+	}
+
+	var updatedOrder *models.Order
+	runUnit := func(txCtx context.Context) error {
+		order, err := s.orderRepo.GetByIDAndUserForUpdate(txCtx, id, userID)
+		if err != nil {
+			if errors.Is(err, repository.ErrNotFound) {
+				return NewNotFoundError("order not found")
+			}
+			return err
+		}
+
+		previousStatus := order.Status
+		eventType, err := ValidateOrderTransition(previousStatus, targetStatus)
+		if err != nil {
+			return err
+		}
+
+		if err := s.orderRepo.UpdateStatus(txCtx, id, userID, previousStatus, targetStatus); err != nil {
+			switch {
+			case errors.Is(err, repository.ErrNotFound):
+				return NewNotFoundError("order not found")
+			case errors.Is(err, repository.ErrConflict):
+				return NewConflictError("INVALID_ORDER_TRANSITION", fmt.Sprintf("order status changed concurrently from %q", previousStatus))
+			default:
+				return err
+			}
+		}
+
+		order.Status = targetStatus
+
+		if s.outboxRepo != nil {
+			lifecyclePayload := models.OrderLifecyclePayload{
+				Order:          *order,
+				PreviousStatus: previousStatus,
+			}
+			payload, err := json.Marshal(lifecyclePayload)
+			if err != nil {
+				if s.transactor == nil {
+					_ = s.orderRepo.UpdateStatus(context.Background(), id, userID, targetStatus, previousStatus)
+				}
+				return fmt.Errorf("marshal %s event: %w", eventType, err)
+			}
+
+			outboxEvent := &models.OutboxEvent{
+				ID:            uuid.New(),
+				AggregateType: models.OutboxAggregateOrder,
+				AggregateID:   order.ID,
+				EventType:     eventType,
+				Payload:       payload,
+				CreatedAt:     time.Now().UTC(),
+			}
+			if err := s.outboxRepo.Insert(txCtx, outboxEvent); err != nil {
+				if s.transactor == nil {
+					_ = s.orderRepo.UpdateStatus(context.Background(), id, userID, targetStatus, previousStatus)
+				}
+				return fmt.Errorf("insert outbox event: %w", err)
+			}
+		}
+
+		updatedOrder = order
+		return nil
+	}
+
+	if s.transactor != nil {
+		if err := s.transactor.WithinTransaction(ctx, runUnit); err != nil {
+			return nil, err
+		}
+		return updatedOrder, nil
+	}
+
+	if err := runUnit(ctx); err != nil {
+		return nil, err
+	}
+	return updatedOrder, nil
 }
 
 func validateOrderRequest(req models.CreateOrderRequest) error {

@@ -199,6 +199,18 @@ curl -s "http://localhost:8080/api/orders?limit=20&offset=0" \
 # Get specific order owned by authenticated user (auth required; 404 for other users' orders)
 curl -s "http://localhost:8080/api/orders/$ORDER_ID" \
   -H "Authorization: Bearer $TOKEN"
+
+# Pay a pending order (pending -> paid; emits OrderPaid)
+curl -s -X POST "http://localhost:8080/api/orders/$ORDER_ID/pay" \
+  -H "Authorization: Bearer $TOKEN"
+
+# Ship a paid order (paid -> shipped; emits OrderShipped)
+curl -s -X POST "http://localhost:8080/api/orders/$ORDER_ID/ship" \
+  -H "Authorization: Bearer $TOKEN"
+
+# Cancel a pending or paid order (pending|paid -> cancelled; emits OrderCancelled)
+curl -s -X POST "http://localhost:8080/api/orders/$ORDER_ID/cancel" \
+  -H "Authorization: Bearer $TOKEN"
 ```
 
 ### Notifications
@@ -234,10 +246,18 @@ ORDER_ID=$(curl -s -X POST http://localhost:8080/api/orders \
   -H "Content-Type: application/json" \
   -d "{\"items\":[{\"product_id\":\"$PRODUCT_ID\",\"quantity\":2}]}" | jq -r '.data.id')
 
-# 5. List orders and verify order + stock deduction
+# 5. Transition order lifecycle: pay -> ship
+curl -s -X POST "http://localhost:8080/api/orders/$ORDER_ID/pay" \
+  -H "Authorization: Bearer $TOKEN"
+curl -s -X POST "http://localhost:8080/api/orders/$ORDER_ID/ship" \
+  -H "Authorization: Bearer $TOKEN"
+
+# 6. List orders, inventory, and notifications generated asynchronously by cmd/notifier
 curl -s http://localhost:8080/api/orders \
   -H "Authorization: Bearer $TOKEN"
 curl -s "http://localhost:8080/api/inventory/$PRODUCT_ID" \
+  -H "Authorization: Bearer $TOKEN"
+curl -s http://localhost:8080/api/notifications \
   -H "Authorization: Bearer $TOKEN"
 ```
 
@@ -267,12 +287,17 @@ curl -s http://localhost:8080/api/orders
 
 ## Outbox Relay Worker & Kafka/Redpanda Topics
 
-### Topic Naming & Partitioning
-- `shopstream.orders.created` — Published when an order is committed (`event_type = "OrderCreated"`).
-  - **Key:** `aggregate_id` (`order.ID` UUID string) so all events for a given order route to the same partition.
+### Topic Naming, Lifecycle Events & Partitioning
+- `shopstream.orders.created` — Serves as the single order lifecycle events topic (kept on one topic so every event for a given order lands on the same partition in causal order).
+  - **Event Types (`event_type` header):**
+    - `OrderCreated` — Order placed (`status: "pending"`)
+    - `OrderPaid` — Payment recorded (`pending -> paid`, includes `previous_status`)
+    - `OrderShipped` — Order shipped (`paid -> shipped`, includes `previous_status`)
+    - `OrderCancelled` — Order cancelled (`pending|paid -> cancelled`, includes `previous_status`; refund handling is out of scope)
+  - **Key:** `aggregate_id` (`order.ID` UUID string) so all lifecycle events for an order preserve partition ordering.
   - **Headers:** `event_id`, `event_type`, `aggregate_type`.
-  - **Payload:** JSON-serialized `Order` including `items` (`product_id`, `quantity`, `unit_price_cents`) and `total_amount_cents`.
-  - **Delivery Guarantee:** At-least-once (downstream consumers should deduplicate by `event_id` or process idempotently).
+  - **Payload:** JSON-serialized `Order` (plus optional `previous_status` on transitions).
+  - **Delivery Guarantee:** At-least-once (downstream consumers deduplicate by `event_id`).
 
 ### Relay Worker Behavior
 - Configured via `REDPANDA_BROKERS` (default `localhost:19092`) and `OUTBOX_POLL_INTERVAL` (default `1s`).
@@ -293,8 +318,8 @@ curl -s http://localhost:8080/api/orders
 ## Phase 5 Readiness (ClickHouse Analytics Consumer)
 
 When building the Phase 5 ClickHouse analytics consumer:
-1. **Independent Consumer Group:** Subscribe to `shopstream.orders.created` using its own consumer group (e.g., `shopstream-analytics`) so analytics reads every order event independently from `shopstream-notifications`.
-2. **Aggregation vs. Side Effects:** Unlike the notification service (which triggers per-order user notifications), the analytics consumer batches/aggregates `OrderCreated` payloads (`total_amount_cents`, `items`, `created_at`) into ClickHouse tables (`shopstream_analytics` DB, e.g., `ReplacingMergeTree` or `order_id` deduplication) for OLAP queries.
+1. **Independent Consumer Group:** Subscribe to `shopstream.orders.created` using its own consumer group (e.g., `shopstream-analytics`) so analytics reads every lifecycle event (`OrderCreated`, `OrderPaid`, `OrderShipped`, `OrderCancelled`) independently from `shopstream-notifications`.
+2. **Lifecycle Status Tracking:** Because the `orders_events` ClickHouse table records `status` at event time (alongside `total_amount_cents`, `items`, `created_at`), all four lifecycle events populate it cleanly with no schema changes required, enabling queries such as average time from placed (`pending`) to `shipped`.
 3. **Host Ports:** Phase 5 ClickHouse will bind host ports `18123` (HTTP) and `19000` (Native) on `shopstream-net` with explicit volume `shopstream-clickhouse-data`.
 
 ## Notification Service (`cmd/notifier`) Operations & Debugging

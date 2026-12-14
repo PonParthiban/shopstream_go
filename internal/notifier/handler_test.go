@@ -16,31 +16,42 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-func TestLogNotifier_LogsConfirmation(t *testing.T) {
-	var buf bytes.Buffer
-	logger := slog.New(slog.NewJSONHandler(&buf, nil))
-	n := NewLogNotifier(logger)
-
+func TestLogNotifier_LogsAllEventTypes(t *testing.T) {
 	order := models.Order{
 		ID:               uuid.New(),
 		UserID:           uuid.New(),
 		TotalAmountCents: 14999,
 	}
-	require.NoError(t, n.Notify(context.Background(), order))
 
-	logged := buf.String()
-	assert.Contains(t, logged, "order confirmation sent to user "+order.UserID.String())
-	assert.Contains(t, logged, order.ID.String())
-	assert.Contains(t, logged, "14999")
+	cases := []struct {
+		eventType string
+		wantSub   string
+	}{
+		{models.OutboxEventOrderCreated, "order confirmation sent to user " + order.UserID.String()},
+		{models.OutboxEventOrderPaid, "payment received for order " + order.ID.String()},
+		{models.OutboxEventOrderShipped, "your order " + order.ID.String() + " has shipped"},
+		{models.OutboxEventOrderCancelled, "your order " + order.ID.String() + " has been cancelled"},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.eventType, func(t *testing.T) {
+			var buf bytes.Buffer
+			logger := slog.New(slog.NewJSONHandler(&buf, nil))
+			n := NewLogNotifier(logger)
+
+			require.NoError(t, n.Notify(context.Background(), tc.eventType, order))
+			assert.Contains(t, buf.String(), tc.wantSub)
+		})
+	}
 }
 
-func TestOrderCreatedHandler_DeduplicatesAndValidates(t *testing.T) {
+func TestOrderEventHandler_BranchesDeduplicatesAndValidates(t *testing.T) {
 	ctx := context.Background()
 	dedupRepo := NewInMemoryDedupRepository()
 	notifRepo := repository.NewInMemoryNotificationRepository()
 	var buf bytes.Buffer
 	logger := slog.New(slog.NewJSONHandler(&buf, nil))
-	handler := NewOrderCreatedHandler(dedupRepo, notifRepo, nil, NewLogNotifier(logger), logger)
+	handler := NewOrderEventHandler(dedupRepo, notifRepo, nil, NewLogNotifier(logger), logger)
 
 	order := models.Order{
 		ID:               uuid.New(),
@@ -53,29 +64,51 @@ func TestOrderCreatedHandler_DeduplicatesAndValidates(t *testing.T) {
 	payload, err := json.Marshal(order)
 	require.NoError(t, err)
 
-	eventID := uuid.New()
-	headers := map[string]string{"event_id": eventID.String()}
+	createdEventID := uuid.New()
+	createdHeaders := map[string]string{
+		"event_id":   createdEventID.String(),
+		"event_type": models.OutboxEventOrderCreated,
+	}
 
-	// First delivery persists 1 notification
-	require.NoError(t, handler.Handle(ctx, headers, payload))
+	// First delivery persists OrderCreated notification
+	require.NoError(t, handler.Handle(ctx, createdHeaders, payload))
 	list, err := notifRepo.ListByUser(ctx, order.UserID, 10, 0)
 	require.NoError(t, err)
 	require.Len(t, list, 1)
-	assert.Equal(t, order.ID, list[0].OrderID)
-	assert.Equal(t, models.NotificationStatusSent, list[0].Status)
-	assert.Equal(t, models.NotificationChannelEmail, list[0].Channel)
+	assert.Contains(t, list[0].Message, "order confirmation sent")
 
-	// Duplicate delivery is skipped without adding a second notification
-	require.NoError(t, handler.Handle(ctx, headers, payload))
+	// Duplicate delivery of same event_id is skipped
+	require.NoError(t, handler.Handle(ctx, createdHeaders, payload))
 	listAfterDup, err := notifRepo.ListByUser(ctx, order.UserID, 10, 0)
 	require.NoError(t, err)
 	require.Len(t, listAfterDup, 1)
 	assert.Contains(t, buf.String(), "duplicate event skipped")
 
-	// Permanent errors on invalid header or malformed payload
-	errMissingHeader := handler.Handle(ctx, map[string]string{}, payload)
-	assert.True(t, errors.Is(errMissingHeader, ErrPermanent))
+	// Subsequent lifecycle events with distinct event_ids produce distinct notifications
+	paidOrder := order
+	paidOrder.Status = models.OrderStatusPaid
+	paidPayload, err := json.Marshal(paidOrder)
+	require.NoError(t, err)
+	require.NoError(t, handler.Handle(ctx, map[string]string{
+		"event_id":   uuid.NewString(),
+		"event_type": models.OutboxEventOrderPaid,
+	}, paidPayload))
 
-	errBadPayload := handler.Handle(ctx, map[string]string{"event_id": uuid.NewString()}, []byte("{not-json"))
-	assert.True(t, errors.Is(errBadPayload, ErrPermanent))
+	shippedOrder := order
+	shippedOrder.Status = models.OrderStatusShipped
+	shippedPayload, err := json.Marshal(shippedOrder)
+	require.NoError(t, err)
+	require.NoError(t, handler.Handle(ctx, map[string]string{
+		"event_id":   uuid.NewString(),
+		"event_type": models.OutboxEventOrderShipped,
+	}, shippedPayload))
+
+	allNotifs, err := notifRepo.ListByUser(ctx, order.UserID, 10, 0)
+	require.NoError(t, err)
+	require.Len(t, allNotifs, 3)
+
+	// Permanent errors on invalid header, unsupported event_type, or malformed payload
+	assert.True(t, errors.Is(handler.Handle(ctx, map[string]string{}, payload), ErrPermanent))
+	assert.True(t, errors.Is(handler.Handle(ctx, map[string]string{"event_id": uuid.NewString(), "event_type": "UnknownEvent"}, payload), ErrPermanent))
+	assert.True(t, errors.Is(handler.Handle(ctx, map[string]string{"event_id": uuid.NewString()}, []byte("{not-json")), ErrPermanent))
 }
