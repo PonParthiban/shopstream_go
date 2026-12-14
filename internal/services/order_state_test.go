@@ -167,4 +167,48 @@ func TestOrderService_TransitionsAndOutboxRollback(t *testing.T) {
 		require.NoError(t, err)
 		assert.Equal(t, models.OrderStatusPending, fetched.Status)
 	})
+
+	t.Run("cancel restores stock and rolls back stock if outbox insert fails", func(t *testing.T) {
+		productRepo := repository.NewInMemoryProductRepository()
+		orderRepo := repository.NewInMemoryOrderRepository()
+		outboxRepo := repository.NewInMemoryOutboxRepository()
+		productSvc := NewProductService(productRepo)
+
+		p, err := productSvc.Create(ctx, models.CreateProductRequest{
+			Name:       "Monitor Arm",
+			PriceCents: 6500,
+			Stock:      10,
+			Category:   "Office",
+		})
+		require.NoError(t, err)
+
+		orderSvc := NewOrderService(orderRepo, productRepo, WithOrderOutbox(outboxRepo))
+		order, err := orderSvc.Create(ctx, userID, models.CreateOrderRequest{
+			Items: []models.OrderItemRequest{{ProductID: p.ID, Quantity: 3}},
+		})
+		require.NoError(t, err)
+
+		afterCreate, err := productSvc.GetByID(ctx, p.ID)
+		require.NoError(t, err)
+		assert.Equal(t, 7, afterCreate.Stock)
+
+		// If outbox insert fails during Cancel, stock must remain 7 and order must remain pending.
+		injectedErr := errors.New("outbox insert failed on cancel")
+		failingSvc := NewOrderService(orderRepo, productRepo, WithOrderOutbox(&failingOutboxRepo{err: injectedErr}))
+		_, err = failingSvc.Cancel(ctx, order.ID, userID)
+		require.ErrorIs(t, err, injectedErr)
+
+		afterFail, err := productSvc.GetByID(ctx, p.ID)
+		require.NoError(t, err)
+		assert.Equal(t, 7, afterFail.Stock)
+
+		// Successful Cancel restores stock back to 10.
+		cancelled, err := orderSvc.Cancel(ctx, order.ID, userID)
+		require.NoError(t, err)
+		assert.Equal(t, models.OrderStatusCancelled, cancelled.Status)
+
+		afterCancel, err := productSvc.GetByID(ctx, p.ID)
+		require.NoError(t, err)
+		assert.Equal(t, 10, afterCancel.Stock)
+	})
 }

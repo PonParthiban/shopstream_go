@@ -1,6 +1,6 @@
-# ShopStream Go Platform (Phase 5 – ClickHouse Analytics Consumer)
+# ShopStream Go Platform
 
-ShopStream is an event-driven e-commerce platform written in Go with Gin, PostgreSQL (`pgx/v5`), Redpanda (`franz-go`), and ClickHouse (`clickhouse-go/v2`). Phase 5 adds an independent batched analytics consumer (`cmd/analytics`) reading `shopstream.orders.created` and writing order lifecycle item events into `shopstream_analytics.order_item_events`.
+ShopStream is an event-driven e-commerce platform built in Go with Gin, PostgreSQL (`pgx/v5`), Redpanda (`franz-go`), and ClickHouse (`clickhouse-go/v2`). It consists of three independent binaries (`cmd/api`, `cmd/notifier`, `cmd/analytics`) connected asynchronously through a PostgreSQL transactional outbox and Redpanda.
 
 ## Architecture
 
@@ -124,12 +124,13 @@ gofmt -l .
 go vet ./...
 go test -count=1 -race -v ./...
 
-# 7. Run full unit + PostgreSQL integration tests (requires Docker Postgres running)
+# 8. Run full unit + PostgreSQL + Redpanda + ClickHouse + full-stack E2E integration tests
+# Requires `make stack-up` running first!
 make test-integration
 # or: INTEGRATION_TESTS=true go test -p 1 -count=1 -race -v ./...
 ```
 
-> Note: Integration tests use `TEST_DATABASE_URL` (falling back to `DATABASE_URL`, or `postgres://shopstream:shopstream_dev_password@localhost:5433/shopstream?sslmode=disable`) and truncate tables between test functions. Use `-p 1` when running integration tests across packages against a single database.
+> Note: Integration tests use `TEST_DATABASE_URL` (falling back to `DATABASE_URL`, or `postgres://shopstream:shopstream_dev_password@localhost:5433/shopstream?sslmode=disable`) and truncate Postgres/ClickHouse tables (plus recreate `shopstream.orders.created` in `e2e/`) between scenarios. Always run `make stack-up` before `make test-integration` and pass `-p 1` across packages.
 
 ## API Endpoints & Curl Examples
 
@@ -223,7 +224,7 @@ curl -s -X POST "http://localhost:8080/api/orders/$ORDER_ID/pay" \
 curl -s -X POST "http://localhost:8080/api/orders/$ORDER_ID/ship" \
   -H "Authorization: Bearer $TOKEN"
 
-# Cancel a pending or paid order (pending|paid -> cancelled; emits OrderCancelled)
+# Cancel a pending or paid order (pending|paid -> cancelled; restores stock atomically and emits OrderCancelled)
 curl -s -X POST "http://localhost:8080/api/orders/$ORDER_ID/cancel" \
   -H "Authorization: Bearer $TOKEN"
 ```
@@ -308,7 +309,7 @@ curl -s http://localhost:8080/api/orders
     - `OrderCreated` — Order placed (`status: "pending"`)
     - `OrderPaid` — Payment recorded (`pending -> paid`, includes `previous_status`)
     - `OrderShipped` — Order shipped (`paid -> shipped`, includes `previous_status`)
-    - `OrderCancelled` — Order cancelled (`pending|paid -> cancelled`, includes `previous_status`; refund handling is out of scope)
+    - `OrderCancelled` — Order cancelled (`pending|paid -> cancelled`, restores reserved product stock atomically in the same transaction, includes `previous_status`; refund handling is out of scope)
   - **Key:** `aggregate_id` (`order.ID` UUID string) so all lifecycle events for an order preserve partition ordering.
   - **Headers:** `event_id`, `event_type`, `aggregate_type`.
   - **Payload:** JSON-serialized `Order` (plus optional `previous_status` on transitions).
@@ -395,16 +396,101 @@ ShopStream intentionally uses three different delivery postures across its produ
   );
   ```
 
-## Phase 6 Readiness (End-to-End Verification & Wrap-Up)
+## System Overview
 
-Phase 6 should validate the entire multi-service pipeline running concurrently (`cmd/api` + `cmd/notifier` + `cmd/analytics` + Postgres + Redpanda + ClickHouse):
-1. Register/login, create products, place orders, and drive transitions (`create -> pay -> ship` and `create -> cancel`).
-2. Confirm atomic Postgres state (`products.stock`, `orders.status`, `outbox_events.published_at`, `processed_events`, `notifications`) and `GET /api/notifications`.
-3. Confirm Redpanda delivery (`shopstream.orders.created`) and ClickHouse OLAP ingestion (`shopstream_analytics.order_item_events`) across both independent consumer groups (`shopstream-notifications` and `shopstream-analytics`) plus graceful shutdown under `SIGINT`/`SIGTERM`.
+```
+                                   ┌──────────────────────────────────────┐
+                                   │     shopstream-postgres (:5433)      │
+                                   │  users, products, orders, order_items│
+                                   │  outbox_events, processed_events,    │
+                                   │  notifications                       │
+                                   └──────▲──────────────────────┬────────┘
+                                          │ tx (stock + order    │ poll unpublished
+                                          │  + outbox_events)    │ outbox_events
+┌────────┐   HTTP/JWT   ┌─────────────────┴──┐                   ▼
+│ Client ├─────────────►│   cmd/api (:8080)  ├─── Outbox Relay ──►┌─────────────────────────────┐
+└────────┘              │  REST API + Relay  │    (at-least-once) │ shopstream-redpanda (:19092)│
+                        └────────────────────┘                    │ topic:                      │
+                                                                  │   shopstream.orders.created │
+                                                                  └───────┬─────────────┬───────┘
+                                                                          │             │
+                                        group: shopstream-notifications   │             │ group: shopstream-analytics
+                                        (manual commit + dedup tx)        ▼             ▼ (batched native insert)
+                                                           ┌──────────────────┐   ┌──────────────────┐
+                                                           │  cmd/notifier    │   │  cmd/analytics   │
+                                                           │ LogNotifier + DB │   │  Batch Writer    │
+                                                           └────────┬─────────┘   └────────┬─────────┘
+                                                                    │                      │
+                                                                    ▼                      ▼
+                                                        shopstream-postgres     shopstream-clickhouse
+                                                        (processed_events +       (:19000 Native / :18123 HTTP)
+                                                           notifications)       shopstream_analytics.order_item_events
+```
+
+See **Delivery Guarantees Across Services** above for how each stage trades off latency, throughput, and duplicate tolerance.
+
+### Prove It to Yourself (Full-Stack Walkthrough)
+
+```bash
+# 1. Start Postgres, Redpanda, Redpanda Console, and ClickHouse
+make stack-up
+make migrate-up
+
+# 2. Export env vars (or source .env) and launch each service in its own terminal
+set -a && source .env && set +a
+make run             # Terminal 1: API + outbox relay (:8080)
+make run-notifier    # Terminal 2: Notification consumer
+make run-analytics   # Terminal 3: ClickHouse analytics consumer
+
+# 3. Register, login, create a product (stock=10), create order (qty=2 -> stock=8), pay, ship
+curl -s -X POST http://localhost:8080/api/users/register \
+  -H "Content-Type: application/json" \
+  -d '{"name":"Alice","email":"alice@example.com","password":"strongpassword123"}'
+
+TOKEN=$(curl -s -X POST http://localhost:8080/api/users/login \
+  -H "Content-Type: application/json" \
+  -d '{"email":"alice@example.com","password":"strongpassword123"}' | jq -r '.data.token')
+
+PRODUCT_ID=$(curl -s -X POST http://localhost:8080/api/products \
+  -H "Authorization: Bearer $TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"name":"Keyboard","description":"Mechanical","price_cents":12999,"stock":10,"category":"Peripherals"}' | jq -r '.data.id')
+
+ORDER_ID=$(curl -s -X POST http://localhost:8080/api/orders \
+  -H "Authorization: Bearer $TOKEN" \
+  -H "Content-Type: application/json" \
+  -d "{\"items\":[{\"product_id\":\"$PRODUCT_ID\",\"quantity\":2}]}" | jq -r '.data.id')
+
+curl -s -X POST "http://localhost:8080/api/orders/$ORDER_ID/pay" -H "Authorization: Bearer $TOKEN"
+curl -s -X POST "http://localhost:8080/api/orders/$ORDER_ID/ship" -H "Authorization: Bearer $TOKEN"
+
+# 4. Also test cancellation + atomic stock restoration (order qty=3 -> stock=5, cancel -> stock=8)
+CANCEL_ORDER_ID=$(curl -s -X POST http://localhost:8080/api/orders \
+  -H "Authorization: Bearer $TOKEN" \
+  -H "Content-Type: application/json" \
+  -d "{\"items\":[{\"product_id\":\"$PRODUCT_ID\",\"quantity\":3}]}" | jq -r '.data.id')
+curl -s -X POST "http://localhost:8080/api/orders/$CANCEL_ORDER_ID/cancel" -H "Authorization: Bearer $TOKEN"
+curl -s "http://localhost:8080/api/inventory/$PRODUCT_ID" -H "Authorization: Bearer $TOKEN"
+
+# 5. Inspect results in the API, Postgres, and ClickHouse
+curl -s http://localhost:8080/api/notifications -H "Authorization: Bearer $TOKEN" | jq
+docker exec -it shopstream-postgres psql -U shopstream -d shopstream \
+  -c "SELECT event_type, aggregate_id, published_at IS NOT NULL AS published FROM outbox_events ORDER BY created_at;"
+docker exec -it shopstream-clickhouse clickhouse-client --user shopstream --password shopstream_dev_password \
+  --query "SELECT event_type, order_id, status, previous_status, line_total_cents FROM shopstream_analytics.order_item_events ORDER BY event_time"
+```
+
+### Known Limitations / Not Implemented
+- **No real email/SMS provider:** `cmd/notifier` uses `LogNotifier` behind the `Notifier` interface; plugging in SES/Twilio is a single implementation swap, though calling an external API inside the Postgres transaction introduces at-least-once external delivery semantics on crash before commit.
+- **No payment gateway or refund workflow:** `POST /api/orders/:id/pay` records payment state transitions without charging a card, and cancelling a `paid` order restores stock without issuing a payment refund.
+- **No RBAC / admin role system:** Any authenticated user can mutate products or inventory (`middleware.Auth` leaves a `AuthClaims` hook for future roles).
+- **No dead-letter Kafka topic:** Malformed messages (`ErrPermanent`) are logged loudly as structured JSON errors and offset-committed rather than forwarded to a dedicated DLQ topic.
+- **No `processed_events` pruning job:** `processed_events` grows indefinitely until a periodic retention cleanup (e.g., deleting rows older than Redpanda's retention window) is scheduled.
+- **No API rate limiting, metrics endpoint, or distributed tracing:** Operational observability is structured `slog` JSON logs only.
 
 ## Notification Service (`cmd/notifier`) Operations & Debugging
 
-- **Deduplication & Delivery Guarantee:** `OrderCreatedHandler` executes `INSERT INTO processed_events ... ON CONFLICT DO NOTHING` and `INSERT INTO notifications ...` inside one PostgreSQL transaction, committing Kafka offsets manually only afterward. DB persistence is strictly atomic (zero duplicate notifications on Kafka redelivery or crash-before-commit). Note that once a real external email/SMS provider is plugged behind `Notifier`, calling it inside the DB transaction leaves a narrow window where a crash after external send and before DB commit could cause an at-least-once duplicate external send (solved later if needed via an async delivery status column).
+- **Deduplication & Delivery Guarantee:** `OrderEventHandler` executes `INSERT INTO processed_events ... ON CONFLICT DO NOTHING` and `INSERT INTO notifications ...` inside one PostgreSQL transaction, committing Kafka offsets manually only afterward. DB persistence is strictly atomic (zero duplicate notifications on Kafka redelivery or crash-before-commit). Note that once a real external email/SMS provider is plugged behind `Notifier`, calling it inside the DB transaction leaves a narrow window where a crash after external send and before DB commit could cause an at-least-once duplicate external send (solved later if needed via an async delivery status column).
 - **Maintenance Note (`processed_events` pruning):** `processed_events` grows monotonically; schedule a periodic retention job (e.g., `DELETE FROM processed_events WHERE processed_at < NOW() - INTERVAL '30 days'`) once events are older than the broker's retention window so Redpanda cannot redeliver them.
 - **Manually Publish a Test Event for Debugging (`rpk`):**
   ```bash

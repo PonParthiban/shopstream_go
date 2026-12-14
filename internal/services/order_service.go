@@ -250,6 +250,23 @@ func (s *orderService) transitionStatus(ctx context.Context, id, userID uuid.UUI
 
 		order.Status = targetStatus
 
+		var restoreItems []models.OrderItemRequest
+		if targetStatus == models.OrderStatusCancelled && len(order.Items) > 0 {
+			restoreItems = make([]models.OrderItemRequest, 0, len(order.Items))
+			for _, item := range order.Items {
+				restoreItems = append(restoreItems, models.OrderItemRequest{
+					ProductID: item.ProductID,
+					Quantity:  item.Quantity,
+				})
+			}
+			if err := s.productRepo.RestoreStockBatch(txCtx, restoreItems); err != nil {
+				if s.transactor == nil {
+					_ = s.orderRepo.UpdateStatus(context.Background(), id, userID, targetStatus, previousStatus)
+				}
+				return fmt.Errorf("restore stock on cancel: %w", err)
+			}
+		}
+
 		if s.outboxRepo != nil {
 			lifecyclePayload := models.OrderLifecyclePayload{
 				Order:          *order,
@@ -258,6 +275,9 @@ func (s *orderService) transitionStatus(ctx context.Context, id, userID uuid.UUI
 			payload, err := json.Marshal(lifecyclePayload)
 			if err != nil {
 				if s.transactor == nil {
+					if len(restoreItems) > 0 {
+						_, _ = s.productRepo.DeductStockBatch(context.Background(), restoreItems)
+					}
 					_ = s.orderRepo.UpdateStatus(context.Background(), id, userID, targetStatus, previousStatus)
 				}
 				return fmt.Errorf("marshal %s event: %w", eventType, err)
@@ -273,6 +293,9 @@ func (s *orderService) transitionStatus(ctx context.Context, id, userID uuid.UUI
 			}
 			if err := s.outboxRepo.Insert(txCtx, outboxEvent); err != nil {
 				if s.transactor == nil {
+					if len(restoreItems) > 0 {
+						_, _ = s.productRepo.DeductStockBatch(context.Background(), restoreItems)
+					}
 					_ = s.orderRepo.UpdateStatus(context.Background(), id, userID, targetStatus, previousStatus)
 				}
 				return fmt.Errorf("insert outbox event: %w", err)

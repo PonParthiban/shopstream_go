@@ -170,8 +170,14 @@ func (c *Consumer) Close() {
 	c.source.Close()
 }
 
-// Run continuously polls Kafka records, buffers them up to batchSize or batchInterval,
-// writes batches to ClickHouse, and flushes any remaining buffered records before exiting on shutdown.
+type pollResult struct {
+	recs []*kgo.Record
+	err  error
+}
+
+// Run continuously polls Kafka records on an uninterrupted poll context (so consumer group
+// rebalancing is never aborted by short batch intervals), buffers up to batchSize or batchInterval,
+// writes batches to ClickHouse, and flushes any remaining buffered records on shutdown.
 func (c *Consumer) Run(ctx context.Context) {
 	c.logger.Info("analytics consumer started",
 		slog.String("group", c.group),
@@ -180,45 +186,120 @@ func (c *Consumer) Run(ctx context.Context) {
 		slog.Duration("batch_interval", c.batchInterval),
 	)
 
-	backoff := 200 * time.Millisecond
-	const maxBackoff = 10 * time.Second
+	pollCh := make(chan pollResult)
+	pollerDone := make(chan struct{})
+	go func() {
+		defer close(pollerDone)
+		backoff := 200 * time.Millisecond
+		const maxBackoff = 10 * time.Second
+		for {
+			if ctx.Err() != nil {
+				return
+			}
+			recs, err := c.source.Poll(ctx)
+			if err != nil {
+				if ctx.Err() != nil {
+					return
+				}
+				select {
+				case pollCh <- pollResult{err: err}:
+				case <-ctx.Done():
+					return
+				}
+				timer := time.NewTimer(backoff)
+				select {
+				case <-ctx.Done():
+					timer.Stop()
+					return
+				case <-timer.C:
+				}
+				backoff *= 2
+				if backoff > maxBackoff {
+					backoff = maxBackoff
+				}
+				continue
+			}
+			backoff = 200 * time.Millisecond
+			if len(recs) == 0 {
+				continue
+			}
+			select {
+			case pollCh <- pollResult{recs: recs}:
+			case <-ctx.Done():
+				return
+			}
+		}
+	}()
+
+	flushTicker := time.NewTicker(c.batchInterval)
+	defer flushTicker.Stop()
 
 	for {
-		if ctx.Err() != nil {
+		select {
+		case <-ctx.Done():
 			c.flushOnShutdown()
+			<-pollerDone
 			return
+
+		case res := <-pollCh:
+			if res.err != nil {
+				c.logger.Warn("analytics consumer poll error", slog.String("error", res.err.Error()))
+				continue
+			}
+			if err := c.bufferRecords(ctx, res.recs); err != nil && ctx.Err() == nil {
+				c.logger.Warn("analytics batch flush failed; will retry", slog.String("error", err.Error()))
+			}
+
+		case <-flushTicker.C:
+			if len(c.pendingRecords) > 0 && time.Since(c.lastFlush) >= c.batchInterval {
+				if err := c.Flush(ctx); err != nil && ctx.Err() == nil {
+					c.logger.Warn("analytics interval flush failed; will retry", slog.String("error", err.Error()))
+				}
+			}
 		}
-
-		pollCtx, cancelPoll := context.WithTimeout(ctx, c.batchInterval)
-		err := c.Step(pollCtx)
-		cancelPoll()
-
-		if err != nil && !errors.Is(err, context.DeadlineExceeded) {
-			if ctx.Err() != nil {
-				c.flushOnShutdown()
-				return
-			}
-			c.logger.Warn("analytics consumer step error, backing off",
-				slog.Duration("backoff", backoff),
-				slog.String("error", err.Error()),
-			)
-			timer := time.NewTimer(backoff)
-			select {
-			case <-ctx.Done():
-				timer.Stop()
-				c.flushOnShutdown()
-				return
-			case <-timer.C:
-			}
-			backoff *= 2
-			if backoff > maxBackoff {
-				backoff = maxBackoff
-			}
-			continue
-		}
-
-		backoff = 200 * time.Millisecond
 	}
+}
+
+func (c *Consumer) bufferRecords(ctx context.Context, recs []*kgo.Record) error {
+	var deadLetterRecs []*kgo.Record
+	for _, rec := range recs {
+		rows, parseErr := ParseRecordRows(rec)
+		if parseErr != nil {
+			if errors.Is(parseErr, ErrPermanent) {
+				c.logger.Error("dead-lettering malformed analytics message",
+					slog.String("topic", rec.Topic),
+					slog.Int("partition", int(rec.Partition)),
+					slog.Int64("offset", rec.Offset),
+					slog.String("key", string(rec.Key)),
+					slog.String("payload", string(rec.Value)),
+					slog.String("error", parseErr.Error()),
+				)
+				deadLetterRecs = append(deadLetterRecs, rec)
+				continue
+			}
+			return parseErr
+		}
+
+		c.pendingRows = append(c.pendingRows, rows...)
+		c.pendingRecords = append(c.pendingRecords, rec)
+
+		if len(c.pendingRecords) >= c.batchSize {
+			if err := c.Flush(ctx); err != nil {
+				return err
+			}
+		}
+	}
+
+	if len(deadLetterRecs) > 0 {
+		if len(c.pendingRecords) == 0 {
+			if err := c.source.Commit(ctx, deadLetterRecs); err != nil {
+				return fmt.Errorf("commit dead-letter offsets: %w", err)
+			}
+		} else {
+			c.pendingRecords = append(c.pendingRecords, deadLetterRecs...)
+		}
+	}
+	return nil
 }
 
 // Step polls once (respecting pollCtx), buffers valid records, and flushes when batchSize or batchInterval triggers.

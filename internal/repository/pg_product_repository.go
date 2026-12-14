@@ -260,15 +260,26 @@ func (r *PostgresProductRepository) RestoreStockBatch(ctx context.Context, items
 		return nil
 	}
 
+	// Sort by product_id to match DeductStockBatch lock ordering and prevent deadlocks.
+	sorted := make([]models.OrderItemRequest, len(items))
+	copy(sorted, items)
+	sort.Slice(sorted, func(i, j int) bool {
+		return sorted[i].ProductID.String() < sorted[j].ProductID.String()
+	})
+
 	const restoreQuery = `
 		UPDATE products
 		SET stock = stock + $2
 		WHERE id = $1`
 
 	q := querierFromContext(ctx, r.pool)
-	for _, item := range items {
-		if _, err := q.Exec(ctx, restoreQuery, item.ProductID, item.Quantity); err != nil {
+	for _, item := range sorted {
+		tag, err := q.Exec(ctx, restoreQuery, item.ProductID, item.Quantity)
+		if err != nil {
 			return mapPGError(err)
+		}
+		if tag.RowsAffected() == 0 {
+			return fmt.Errorf("%w: product %s", ErrNotFound, item.ProductID)
 		}
 	}
 	return nil

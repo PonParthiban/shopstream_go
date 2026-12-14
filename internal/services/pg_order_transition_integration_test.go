@@ -148,4 +148,69 @@ func TestOrderService_PostgresTransitionsAndRollback_Integration(t *testing.T) {
 		assert.Equal(t, int64(1), succeeded.Load())
 		assert.Equal(t, int64(goroutines-1), conflicts.Load())
 	})
+
+	t.Run("cancel restores stock atomically and concurrent cancels never double-restore", func(t *testing.T) {
+		_, err := pool.Exec(ctx, "TRUNCATE TABLE outbox_events")
+		require.NoError(t, err)
+
+		beforeProduct, err := productSvc.GetByID(ctx, product.ID)
+		require.NoError(t, err)
+		initialStock := beforeProduct.Stock
+
+		order, err := orderSvc.Create(ctx, user.ID, models.CreateOrderRequest{
+			Items: []models.OrderItemRequest{{ProductID: product.ID, Quantity: 4}},
+		})
+		require.NoError(t, err)
+
+		afterCreate, err := productSvc.GetByID(ctx, product.ID)
+		require.NoError(t, err)
+		assert.Equal(t, initialStock-4, afterCreate.Stock)
+
+		// Outbox failure on Cancel rolls back both status and stock restoration.
+		injectedErr := errors.New("forced outbox failure on cancel")
+		failingSvc := NewOrderService(
+			orderRepo,
+			productRepo,
+			WithOrderTransactor(txManager),
+			WithOrderOutbox(&failingOutboxRepo{err: injectedErr}),
+		)
+		_, err = failingSvc.Cancel(ctx, order.ID, user.ID)
+		require.ErrorIs(t, err, injectedErr)
+
+		afterFailedCancel, err := productSvc.GetByID(ctx, product.ID)
+		require.NoError(t, err)
+		assert.Equal(t, initialStock-4, afterFailedCancel.Stock)
+
+		// Concurrent Cancel calls: only one wins and restores stock once.
+		const goroutines = 8
+		var (
+			wg        sync.WaitGroup
+			succeeded atomic.Int64
+			conflicts atomic.Int64
+		)
+		start := make(chan struct{})
+		for i := 0; i < goroutines; i++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				<-start
+				_, err := orderSvc.Cancel(ctx, order.ID, user.ID)
+				if err == nil {
+					succeeded.Add(1)
+				} else {
+					assert.ErrorIs(t, err, ErrConflict)
+					conflicts.Add(1)
+				}
+			}()
+		}
+		close(start)
+		wg.Wait()
+
+		assert.Equal(t, int64(1), succeeded.Load())
+		assert.Equal(t, int64(goroutines-1), conflicts.Load())
+
+		afterCancel, err := productSvc.GetByID(ctx, product.ID)
+		require.NoError(t, err)
+		assert.Equal(t, initialStock, afterCancel.Stock, "stock must be restored exactly once to pre-order level")
+	})
 }
