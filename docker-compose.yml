@@ -1,0 +1,50 @@
+name: shopstream
+
+services:
+  shopstream-postgres:
+    image: postgres:16-alpine
+    container_name: shopstream-postgres
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-shopstream}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-shopstream_dev_password}
+      POSTGRES_DB: ${POSTGRES_DB:-shopstream}
+    ports:
+      - "${POSTGRES_PORT:-5433}:5432"
+    volumes:
+      - shopstream-pg-data:/var/lib/postgresql/data
+    networks:
+      - shopstream-net
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-shopstream} -d ${POSTGRES_DB:-shopstream}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  shopstream-migrate:
+    image: migrate/migrate:v4.18.2
+    container_name: shopstream-migrate
+    profiles: ["tools"]
+    depends_on:
+      shopstream-postgres:
+        condition: service_healthy
+    volumes:
+      - ./migrations:/migrations:ro
+    networks:
+      - shopstream-net
+    entrypoint:
+      [
+        "migrate",
+        "-path",
+        "/migrations",
+        "-database",
+        "postgres://${POSTGRES_USER:-shopstream}:${POSTGRES_PASSWORD:-shopstream_dev_password}@shopstream-postgres:5432/${POSTGRES_DB:-shopstream}?sslmode=disable",
+      ]
+
+networks:
+  shopstream-net:
+    name: shopstream-net
+    driver: bridge
+
+volumes:
+  shopstream-pg-data:
+    name: shopstream-pg-data
